@@ -1,6 +1,7 @@
-// Runs the three steps against a platform, Cloudflare and a GitHub token service made up here.
+// Runs the three steps against a platform, Cloudflare, Vercel and a GitHub token service made up here.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -21,6 +22,7 @@ let finished
 let withdrawn
 let known
 let siteHeaders
+let onVercel
 
 before(async () => {
   server = createServer(async (request, response) => {
@@ -36,6 +38,7 @@ before(async () => {
       started = { ...JSON.parse(body), path: searchParams.get('path'), authorization: request.headers.authorization }
       const hashes = [...new Set(Object.values(started.manifest).map(({ hash }) => hash))]
       const buckets = known ? [] : hashes.map((hash) => [hash])
+      if (onVercel) return answer({ token: 'upload', vercel: { uploadUrl: `${origin}/vercel?teamId=team`, token: 'only this project' } }, 201)
       const cloudflare = { result: { jwt: known ? 'all there' : 'may upload', buckets } }
       return answer({ token: 'upload', uploadUrl: `${origin}/cloudflare?base64=true`, cloudflare }, 201)
     }
@@ -48,8 +51,19 @@ before(async () => {
       const isLast = uploaded.length === Object.keys(started.manifest).length
       return answer({ result: isLast ? { jwt: 'all there' } : {} }, isLast ? 201 : 202)
     }
+    if (pathname === '/vercel') {
+      assert.equal(request.headers.authorization, 'Bearer only this project')
+      assert.equal(createHash('sha1').update(body).digest('hex'), request.headers['x-vercel-digest'])
+      if (body === 'refused') return answer({ error: { code: 'forbidden', message: 'Not allowed' } }, 403)
+      uploaded.push({ hash: request.headers['x-vercel-digest'], text: body })
+      return answer({})
+    }
     if (pathname === '/api/deploy/finish') {
       finished = { ...JSON.parse(body), authorization: request.headers.authorization }
+      if (onVercel) {
+        const missing = JSON.parse(finished.files).map(([, sha]) => sha).filter((sha) => !uploaded.some(({ hash }) => hash === sha))
+        if (missing.length > 0) return answer({ missing })
+      }
       return answer({ address: `${origin}/site` })
     }
     if (pathname === '/api/deploy/withdraw') {
@@ -69,6 +83,7 @@ beforeEach(() => {
   finished = null
   withdrawn = null
   known = false
+  onVercel = false
   siteHeaders = { 'X-Projects-Platform': 'checked' }
   uploaded = []
   repo = mkdtempSync(join(tmpdir(), 'repo-'))
@@ -154,9 +169,9 @@ test('links in the archive cannot pull other files into the upload', async () =>
 })
 
 /** An archive with a single page, as the build step leaves it. */
-async function archivePage() {
+async function archivePage(page = 'page') {
   mkdirSync(join(repo, 'files', '0'), { recursive: true })
-  writeFileSync(join(repo, 'files', '0', 'index.html'), 'page')
+  writeFileSync(join(repo, 'files', '0', 'index.html'), page)
   const ARCHIVE = join(repo, 'files.tar.gz')
   await new Promise((done) => spawn('tar', ['-czf', ARCHIVE, '-C', join(repo, 'files'), '.']).on('close', done))
   return { ...github(), PLATFORM: origin, PROJECTS: JSON.stringify([PROJECT]), ARCHIVE }
@@ -168,6 +183,27 @@ test('nothing is sent again that Cloudflare already has', async () => {
   assert.equal(upload.code, 0, upload.output)
   assert.deepEqual(uploaded, [])
   assert.equal(finished.files, 'all there')
+  rmSync(repo, { recursive: true })
+})
+
+test('Vercel gets only the files it asks for', async () => {
+  onVercel = true
+  const env = await archivePage()
+  for (const attempt of ['first', 'second']) {
+    const upload = await step('upload', env)
+    assert.equal(upload.code, 0, `${attempt}: ${upload.output}`)
+    assert.deepEqual(uploaded.map(({ text }) => text), ['page'])
+  }
+  assert.deepEqual(JSON.parse(finished.files), [['index.html', createHash('sha1').update('page').digest('hex'), 4]])
+  assert.equal(finished.notFound, 'single-page-application')
+  rmSync(repo, { recursive: true })
+})
+
+test("Vercel's explanation shows up on GitHub", async () => {
+  onVercel = true
+  const { code, output } = await step('upload', await archivePage('refused'))
+  assert.equal(code, 1)
+  assert.match(output, /::error::Not allowed/)
   rmSync(repo, { recursive: true })
 })
 
