@@ -1,4 +1,4 @@
-// Runs the three steps against a platform and a GitHub token service made up here.
+// Runs the three steps against a platform, Cloudflare and a GitHub token service made up here.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -18,6 +18,9 @@ let refuse
 let started
 let uploaded
 let finished
+let withdrawn
+let known
+let siteHeaders
 
 before(async () => {
   server = createServer(async (request, response) => {
@@ -30,12 +33,31 @@ before(async () => {
     if (refuse) return answer({ error: 'Kein Projekt ist mit diesem Repo verbunden.' }, 403)
     if (pathname === '/api/deploy/projects') return answer([PROJECT])
     if (pathname === '/api/deploy') {
-      started = { ...JSON.parse(body), authorization: request.headers.authorization }
-      return answer({ token: 'upload', missing: started.files.map(({ hash }) => hash) })
+      started = { ...JSON.parse(body), path: searchParams.get('path'), authorization: request.headers.authorization }
+      const hashes = [...new Set(Object.values(started.manifest).map(({ hash }) => hash))]
+      const buckets = known ? [] : hashes.map((hash) => [hash])
+      const cloudflare = { result: { jwt: known ? 'all there' : 'may upload', buckets } }
+      return answer({ token: 'upload', uploadUrl: `${origin}/cloudflare?base64=true`, cloudflare }, 201)
     }
-    if (pathname === '/api/deploy/finish') finished = true
-    else uploaded.push(body)
-    answer({})
+    if (pathname === '/cloudflare') {
+      assert.equal(request.headers.authorization, 'Bearer may upload')
+      const form = await new Response(body, { headers: { 'Content-Type': request.headers['content-type'] } }).formData()
+      for (const [hash, file] of form) {
+        uploaded.push({ hash, type: file.type, text: Buffer.from(await file.text(), 'base64').toString() })
+      }
+      const isLast = uploaded.length === Object.keys(started.manifest).length
+      return answer({ result: isLast ? { jwt: 'all there' } : {} }, isLast ? 201 : 202)
+    }
+    if (pathname === '/api/deploy/finish') {
+      finished = { ...JSON.parse(body), authorization: request.headers.authorization }
+      return answer({ address: `${origin}/site` })
+    }
+    if (pathname === '/api/deploy/withdraw') {
+      withdrawn = searchParams.get('path')
+      return response.writeHead(204).end()
+    }
+    if (pathname === '/site/') return response.writeHead(200, siteHeaders).end('page')
+    answer({}, 404)
   })
   await new Promise((done) => server.listen(0, '127.0.0.1', done))
   origin = `http://127.0.0.1:${server.address().port}`
@@ -44,7 +66,10 @@ after(() => server.close())
 
 beforeEach(() => {
   refuse = false
-  finished = false
+  finished = null
+  withdrawn = null
+  known = false
+  siteHeaders = { 'X-Projects-Platform': 'checked' }
   uploaded = []
   repo = mkdtempSync(join(tmpdir(), 'repo-'))
   mkdirSync(join(repo, 'app'))
@@ -56,7 +81,8 @@ beforeEach(() => {
       fs.mkdirSync('dist')
       fs.writeFileSync('dist/index.html', '<img src="/logo:1.svg">' + JSON.stringify(Object.keys(process.env)))
       fs.writeFileSync('dist/logo:1.svg', '<svg/>')
-      fs.writeFileSync('dist/_headers', '/*\\n  X-Robots-Tag: noindex\\n')`,
+      fs.writeFileSync('dist/_headers', '/*\\n  X-Robots-Tag: noindex\\n')
+      fs.writeFileSync('dist/_redirects', '/old /new 301')`,
   }
   for (const [name, content] of Object.entries(files)) writeFileSync(join(repo, 'app', name), content)
 })
@@ -90,14 +116,23 @@ test('settings, build and upload work hand in hand', async () => {
   assert.equal(upload.code, 0, upload.output)
   assert.equal(started.path, 'group/demo')
   assert.equal(started.authorization, `Bearer for ${origin}`)
-  assert.equal(started.notFound, 'single-page-application')
-  assert.deepEqual(started.headers, [{ path: '/*', set: [['X-Robots-Tag', 'noindex']], unset: [] }])
-  assert.deepEqual(started.files.map(({ path }) => path).sort(), ['index.html', 'logo:1.svg'])
-  assert.equal(uploaded.length, 2)
-  const page = uploaded.find((content) => content.includes('<img'))
-  assert.ok(page.includes('BASE_PATH'))
-  assert.ok(!page.includes('ACTIONS_ID_TOKEN'))
-  assert.ok(finished)
+  assert.deepEqual(Object.keys(started.manifest).sort(), ['/index.html', '/logo:1.svg'])
+  assert.match(started.manifest['/index.html'].hash, /^[0-9a-f]{32}$/)
+  assert.deepEqual(finished, {
+    files: 'all there',
+    notFound: 'single-page-application',
+    headers: '/*\n  X-Robots-Tag: noindex\n',
+    redirects: '/old /new 301',
+    authorization: 'Bearer upload',
+  })
+  const page = uploaded.find(({ hash }) => hash === started.manifest['/index.html'].hash)
+  const logo = uploaded.find(({ hash }) => hash === started.manifest['/logo:1.svg'].hash)
+  assert.deepEqual([page.type, logo.type, logo.text], ['text/html; charset=utf-8', 'image/svg+xml', '<svg/>'])
+  // References stay as they are, since the project has an address of its own.
+  assert.ok(page.text.includes('<img src="/logo:1.svg">'))
+  assert.ok(page.text.includes('BASE_PATH'))
+  assert.ok(!page.text.includes('ACTIONS_ID_TOKEN'))
+  assert.equal(withdrawn, null)
   rmSync(repo, { recursive: true })
 })
 
@@ -112,9 +147,36 @@ test('links in the archive cannot pull other files into the upload', async () =>
   await new Promise((done) => spawn('tar', ['-czf', ARCHIVE, '-C', files, '.']).on('close', done))
   const upload = await step('upload', { ...github(), PLATFORM: origin, PROJECTS: JSON.stringify([PROJECT]), ARCHIVE })
   assert.equal(upload.code, 0, upload.output)
-  assert.ok(uploaded.includes('page'))
-  assert.ok(!started.files.some(({ path }) => path.startsWith('folder/')))
-  assert.ok(!uploaded.some((content) => content.includes('root:')))
+  assert.ok(uploaded.some(({ text }) => text === 'page'))
+  assert.ok(!Object.keys(started.manifest).some((path) => path.startsWith('/folder/')))
+  assert.ok(![...uploaded.map(({ text }) => text), finished.headers].some((content) => content.includes('root:')))
+  rmSync(repo, { recursive: true })
+})
+
+/** An archive with a single page, as the build step leaves it. */
+async function archivePage() {
+  mkdirSync(join(repo, 'files', '0'), { recursive: true })
+  writeFileSync(join(repo, 'files', '0', 'index.html'), 'page')
+  const ARCHIVE = join(repo, 'files.tar.gz')
+  await new Promise((done) => spawn('tar', ['-czf', ARCHIVE, '-C', join(repo, 'files'), '.']).on('close', done))
+  return { ...github(), PLATFORM: origin, PROJECTS: JSON.stringify([PROJECT]), ARCHIVE }
+}
+
+test('nothing is sent again that Cloudflare already has', async () => {
+  known = true
+  const upload = await step('upload', await archivePage())
+  assert.equal(upload.code, 0, upload.output)
+  assert.deepEqual(uploaded, [])
+  assert.equal(finished.files, 'all there')
+  rmSync(repo, { recursive: true })
+})
+
+test('a project that answers without the check is taken offline', async () => {
+  siteHeaders = {}
+  const { code, output } = await step('upload', { ...(await archivePage()), PROBE_SECONDS: '1' })
+  assert.equal(code, 1)
+  assert.match(output, /::error::.*ohne Zugangsprüfung/)
+  assert.equal(withdrawn, 'group/demo')
   rmSync(repo, { recursive: true })
 })
 

@@ -1,6 +1,6 @@
 # projects-platform-deploy
 
-Baut ein Projekt mit GitHub Actions und lädt die fertigen Dateien auf eine Projects-Platform hoch.
+Baut ein Projekt mit GitHub Actions und bringt es über eine Projects-Platform online, als eigenen Worker bei Cloudflare.
 
 ## Verwenden
 
@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: andi-rainer/projects-platform-deploy/.github/workflows/deploy.yml@<Commit> # v1.0.0
+    uses: andi-rainer/projects-platform-deploy/.github/workflows/deploy.yml@<Commit> # v2.0.0
     with:
       platform: https://projects.example.workers.dev
 ```
@@ -44,12 +44,14 @@ Ordner, Build-Skript und Ausgabeordner stehen in der Verwaltung der Plattform, n
 | --- | --- | --- |
 | Settings | fragt die Plattform, welche Projekte zu Repo und Branch gehören | `id-token: write` |
 | Build | installiert Abhängigkeiten und baut | `contents: read` |
-| Upload | lädt die fertigen Dateien hoch, ohne sie auszuführen | `id-token: write` |
+| Upload | meldet der Plattform die Dateien, schickt sie direkt an Cloudflare und prüft danach, dass die Adresse geschützt ist | `id-token: write` |
 
 - Es gibt kein gespeichertes Secret. GitHub stellt jedem Lauf einen kurzlebigen Ausweis (OIDC) aus, den die
   Plattform prüft.
 - Code des Projekts und seiner Abhängigkeiten läuft nur im Job „Build“. Dort lässt sich dieser Ausweis nicht anfordern.
 - Alle Skripte kommen aus genau dem Commit, der im Workflow steht. Von der Plattform wird kein Code geladen.
+- Der Schlüssel für Cloudflare bleibt auf der Plattform. Ein Lauf bekommt nur die Erlaubnis, die Dateien dieses einen
+  Projekts hochzuladen. Sie gilt höchstens eine Stunde.
 - Verwendete Actions sind auf Commits festgelegt.
 
 ## Lokal ausprobieren
@@ -57,7 +59,7 @@ Ordner, Build-Skript und Ausgabeordner stehen in der Verwaltung der Plattform, n
 Im Ordner eines Projekts mit installierten Abhängigkeiten:
 
 ```sh
-node /pfad/zu/projects-platform-deploy/deploy.mjs check --path=mein-projekt
+node /pfad/zu/projects-platform-deploy/deploy.mjs check
 ```
 
 ## Neue Version veröffentlichen
@@ -66,4 +68,9 @@ node /pfad/zu/projects-platform-deploy/deploy.mjs check --path=mein-projekt
 2. Versions-Tag setzen, z. B. `v1.0.1`. Ein veröffentlichter Tag wird nicht mehr verschoben.
 3. In der Plattform Commit und Version in `shared/workflow.ts` eintragen.
 
-Bestehende Projekte bleiben auf ihrer Version, bis ihre Workflow-Datei geändert wird.
+Bestehende Projekte bleiben auf ihrer Version, bis ihre Workflow-Datei geändert wird. Passt eine alte Version nicht mehr
+zur Plattform, kommt ihr Commit dort in die Liste der veralteten. „Neu bauen“ ersetzt die Datei dann.
+
+Version 2 gehört zu Plattformen, die jedes Projekt als eigenen Worker betreiben. Projekte laufen damit unter der Wurzel
+einer eigenen Adresse, Pfade in Dateien werden nicht mehr umgeschrieben. `_headers` und `_redirects` liest Cloudflare
+selbst.

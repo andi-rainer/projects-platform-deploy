@@ -4,10 +4,10 @@
 //
 //   settings  asks the platform which projects belong to this repo and branch
 //   build     installs and builds them and packs the finished files, without any credentials
-//   upload    sends the files to the platform and never executes them
+//   upload    sends the files to Cloudflare, with a permission from the platform, and never executes them
 //
 // To try a build without uploading, run this in the folder of a project:
-// `node deploy.mjs check --path=<path> [--script=…] [--output=…]`
+// `node deploy.mjs check [--script=…] [--output=…]`
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -37,7 +37,35 @@ const SERVER_FRAMEWORKS = [
 ]
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024
-const PARALLEL_UPLOADS = 6
+const MAX_FILES = 20_000
+const PARALLEL_UPLOADS = 3
+/** How long Cloudflare may take until a new address works. */
+const PROBE_SECONDS = Number(process.env.PROBE_SECONDS ?? 90)
+/** Set by the check in front of every project, on every answer. */
+const CHECK_HEADER = 'X-Projects-Platform'
+
+/** What browsers insist on; Cloudflare delivers a file with the type it was uploaded with. */
+const TYPES = {
+  html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', cjs: 'text/javascript',
+  txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', xml: 'text/xml', vtt: 'text/vtt', ics: 'text/calendar',
+  json: 'application/json', map: 'application/json', geojson: 'application/geo+json', webmanifest: 'application/manifest+json',
+  wasm: 'application/wasm', pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip', rtf: 'application/rtf',
+  svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  avif: 'image/avif', ico: 'image/vnd.microsoft.icon', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff',
+  woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf', eot: 'application/vnd.ms-fontobject',
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', ogv: 'video/ogg',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', ogg: 'audio/ogg', wav: 'audio/wav', flac: 'audio/flac', aac: 'audio/aac',
+  glb: 'model/gltf-binary', gltf: 'model/gltf+json',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+}
+/** "application/null" is Cloudflare's word for delivering a file without a type. */
+export function contentType(name) {
+  const extension = extname(name).slice(1).toLowerCase()
+  const type = Object.hasOwn(TYPES, extension) ? TYPES[extension] : 'application/null'
+  return type.startsWith('text/') ? `${type}; charset=utf-8` : type
+}
 
 class DeployError extends Error {}
 
@@ -47,28 +75,20 @@ function run(command, args, options = {}) {
   if (status !== 0) throw new DeployError(`"${command} ${args.join(' ')}" ist fehlgeschlagen.${error ? ` ${error.message}` : ''}`)
 }
 
-/** Makes the known build tools emit their files for the given base path. */
-export function withBasePath(script, base) {
+/**
+ * Every project has an address of its own and runs at its root. A build script may still name another
+ * path, e.g. from GitHub Pages. Nuxt has to generate files instead of a server.
+ */
+export function atRoot(script) {
   const setFlag = (text, tool, flag) =>
     text.replace(new RegExp(`(?<![\\w-])${tool}(?![\\w:-])([^&|;"]*)`, 'g'), (_, args) => {
       const others = args.replace(new RegExp(`\\s${flag}(=|\\s+)\\S+`, 'g'), '')
-      return `${tool} ${flag}=${base}${others}`
+      return `${tool} ${flag}=/${others}`
     })
   let result = setFlag(script, 'vite build', '--base')
   result = setFlag(result, 'astro build', '--base')
   result = setFlag(result, 'ng build', '--base-href')
   return result.replace(/(?<![\w-])nux[ti] build(?![\w:-])/g, 'nuxt generate')
-}
-
-/**
- * Prefixes root-relative references such as "/logo.png" that build tools leave alone.
- * Only touches complete string or url() values that name a file which really exists in the build.
- */
-export function prefixFileReferences(text, files, slug) {
-  return text.replace(
-    /(?<!\+\s*)(["'`(])\/(?!\/)([^"'`()\\\s?#]+\.[a-z0-9]+)(?=[\\"'`)\s?#])/gi,
-    (match, open, path) => (files.has(path) ? `${open}/${slug}/${path}` : match),
-  )
 }
 
 /** Never follows links, which readdir's own recursion does. */
@@ -78,26 +98,6 @@ export const listFiles = (directory, below = '') =>
     if (entry.isDirectory()) return listFiles(directory, `${path}/`)
     return entry.isFile() ? [path] : []
   })
-
-function prefixBuildOutput(output, slug) {
-  const names = listFiles(output)
-  const files = new Set(names)
-  const texts = names.filter((name) => /\.(html|js|mjs|css|txt|json|webmanifest)$/.test(name))
-  const contents = new Map(texts.map((name) => [name, readFileSync(join(output, name), 'utf8')]))
-  const hashed = files.has('ngsw.json') || [...contents].some(([name, text]) => name.endsWith('.html') && /\sintegrity=/.test(text))
-  if (hashed) {
-    console.log('Dateien sind mit Prüfsummen gesichert, Pfade wie "/logo.png" bleiben deshalb unverändert.')
-    return
-  }
-  let changed = 0
-  for (const [name, text] of contents) {
-    const result = prefixFileReferences(text, files, slug)
-    if (result === text) continue
-    writeFileSync(join(output, name), result)
-    changed++
-  }
-  if (changed > 0) console.log(`Pfade wie "/logo.png" in ${changed} Dateien auf /${slug}/ umgestellt.`)
-}
 
 function findOutput(preferred) {
   const nested = existsSync('dist')
@@ -116,7 +116,7 @@ function findOutput(preferred) {
 }
 
 /** Next.js has no flags for this, so its config is wrapped for the duration of the build. */
-function wrapNextConfig(slug, undo) {
+function wrapNextConfig(undo) {
   const existing = NEXT_CONFIGS.find((name) => existsSync(name))
   const original = existing && existing.replace('next.config', 'next.config.original')
   if (existing) renameSync(existing, original)
@@ -129,7 +129,8 @@ export default async (phase, context) => {
     ...config,
     output: 'export',
     distDir: '.next',
-    basePath: '/${slug}',
+    basePath: '',
+    assetPrefix: undefined,
     images: { ...config.images, unoptimized: true },
   }
 }
@@ -163,54 +164,35 @@ function install({ name, directory, locked }) {
 }
 
 /** Returns the output folder if the framework determines it. */
-function build(slug, manifest, script, output, packageManager, undo) {
-  const env = { ...process.env, BASE_PATH: `/${slug}/` }
+function build(manifest, script, output, packageManager, undo) {
+  // BASE_PATH is for projects that read their path from it.
+  const env = { ...process.env, BASE_PATH: '/' }
   const dependencies = { ...manifest.dependencies, ...manifest.devDependencies }
   const server = SERVER_FRAMEWORKS.find((name) => name in dependencies)
   if (server) {
     if (!output) {
-      throw new DeployError(`${server} rendert normalerweise auf einem Server. Den statischen Export einrichten, den Pfad aus BASE_PATH lesen und den Ausgabeordner in der Verwaltung eintragen.`)
+      throw new DeployError(`${server} rendert normalerweise auf einem Server. Den statischen Export einrichten und den Ausgabeordner in der Verwaltung eintragen.`)
     }
     return run(packageManager, ['run', script], { env })
   }
 
-  const base = `/${slug}/`
   const source = readFileSync('package.json', 'utf8')
   const scripts = Object.fromEntries(
-    Object.entries(manifest.scripts).map(([name, command]) => [name, withBasePath(command, base)]),
+    Object.entries(manifest.scripts).map(([name, command]) => [name, atRoot(command)]),
   )
   writeFileSync('package.json', JSON.stringify({ ...manifest, scripts }, null, 2))
   undo.push(() => writeFileSync('package.json', source))
-  if ('next' in dependencies) wrapNextConfig(slug, undo)
+  if ('next' in dependencies) wrapNextConfig(undo)
 
   run(packageManager, ['run', script], {
-    env: { ...env, NUXT_APP_BASE_URL: base, PUBLIC_URL: base.slice(0, -1) },
+    env: { ...env, NUXT_APP_BASE_URL: '/', PUBLIC_URL: '' },
   })
   if ('next' in dependencies) return 'out'
   if ('nuxt' in dependencies) return '.output/public'
 }
 
-/** Reads the _headers format of Cloudflare and Netlify. */
-export function parseHeaders(text) {
-  const rules = []
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim() || line.trim().startsWith('#')) continue
-    if (!/^\s/.test(line)) {
-      rules.push({ path: line.trim(), set: [], unset: [] })
-      continue
-    }
-    const rule = rules.at(-1)
-    const [, removed, name, value] = /^\s+(?:!\s*(\S+)|([^:\s]+):\s*(.*?))\s*$/.exec(line) ?? []
-    if (!rule || !(removed || name)) throw new DeployError(`Zeile in _headers nicht verstanden: ${line.trim()}`)
-    if (removed) rule.unset.push(removed)
-    else rule.set.push([name, value])
-  }
-  // Rules for a complete address belong to another host.
-  return rules.filter(({ path }) => path.startsWith('/'))
-}
-
 /** Builds one project and copies its finished files to the target folder. */
-function buildProject({ path, directory, script, output }, target, installed) {
+function buildProject({ directory, script, output }, target, installed) {
   const root = process.cwd()
   const undo = []
   try {
@@ -228,7 +210,7 @@ function buildProject({ path, directory, script, output }, target, installed) {
         install(packageManager)
         installed.add(packageManager.directory)
       }
-      const known = build(path, manifest, script || 'build', output, packageManager.name, undo)
+      const known = build(manifest, script || 'build', output, packageManager.name, undo)
       output ||= known
     }
 
@@ -238,7 +220,6 @@ function buildProject({ path, directory, script, output }, target, installed) {
       dereference: true,
       filter: (path) => path === source || !/^(\.(?!well-known$)|node_modules$)/.test(basename(path)),
     })
-    prefixBuildOutput(target, path)
     console.log(`\n${listFiles(target).length} Dateien aus "${source}".`)
   } finally {
     for (const step of undo.reverse()) step()
@@ -246,7 +227,7 @@ function buildProject({ path, directory, script, output }, target, installed) {
   }
 }
 
-/** What the platform has to know about the files. Links are skipped, so nothing outside the folder gets in. */
+/** What Cloudflare has to know about the files. Links are skipped, so nothing outside the folder gets in. */
 function describeFiles(target) {
   const special = (name) => {
     const file = join(target, name)
@@ -254,19 +235,25 @@ function describeFiles(target) {
     rmSync(file, { force: true, recursive: true })
     return text
   }
-  const headers = parseHeaders(special('_headers'))
-  if (special('_redirects')) console.log('Hinweis: _redirects wird nicht unterstützt und deshalb ignoriert.')
+  const headers = special('_headers')
+  const redirects = special('_redirects')
 
-  const files = listFiles(target).map((name) => {
+  const names = listFiles(target)
+  if (names.length > MAX_FILES) throw new DeployError(`Mehr als ${MAX_FILES.toLocaleString('de')} Dateien nimmt Cloudflare nicht an.`)
+  const manifest = {}
+  const files = new Map()
+  for (const name of names) {
     const content = readFileSync(join(target, name))
     if (content.length > MAX_FILE_SIZE) throw new DeployError(`${name} ist größer als 25 MB.`)
-    return { path: name, hash: createHash('sha256').update(content).digest('hex'), size: content.length }
-  })
-  const names = files.map(({ path }) => path)
+    // The type belongs to it, because Cloudflare keeps it together with the content.
+    const hash = createHash('sha256').update(content).update(`\0${contentType(name)}`).digest('hex').slice(0, 32)
+    manifest[`/${name}`] = { hash, size: content.length }
+    files.set(hash, name)
+  }
   const pages = names.filter((name) => extname(name) === '.html')
   const notFound = names.includes('404.html') ? '404-page' : pages.length === 1 ? 'single-page-application' : 'none'
-  console.log(`${files.length} Dateien, unbekannte Pfade: ${notFound}.`)
-  return { headers, files, notFound }
+  console.log(`${names.length} Dateien, unbekannte Pfade: ${notFound}.`)
+  return { headers, redirects, manifest, files, notFound }
 }
 
 /** Proves to the platform which repo and branch this run belongs to, without a stored secret. */
@@ -287,39 +274,80 @@ async function request(url, init, attempts = 4) {
     const temporary = !(response instanceof Response) || response.status >= 500 || response.status === 429
     if (!temporary || attempt === attempts) {
       const body = response instanceof Response ? await response.json().catch(() => null) : null
-      const details = Object.values(body?.fields ?? {}).join(' ')
+      const details = [...Object.values(body?.fields ?? {}), ...(body?.errors ?? []).map(({ message }) => message)].join(' ')
       throw new DeployError([body?.error ?? `Keine Antwort von ${new URL(url).host} (${response.status ?? response.message}).`, details].join(' ').trim())
     }
     await new Promise((done) => setTimeout(done, 500 * 2 ** attempt))
   }
 }
 
-async function uploadProject(platform, path, target) {
-  const { headers, files, notFound } = describeFiles(target)
-  const response = await request(`${platform}/api/deploy`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${await workflowToken(platform)}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path, notFound, headers, files }),
-  })
-  const { token, missing } = await response.json()
-  console.log(`${missing.length} neue oder geänderte Dateien werden hochgeladen.`)
-
-  const names = new Map(files.map((file) => [file.hash, file.path]))
-  const queue = [...missing]
-  const authorization = { Authorization: `Bearer ${token}` }
+/** Sends the files Cloudflare does not have yet and returns its confirmation that all have arrived. */
+async function sendFiles(uploadUrl, { jwt, buckets }, target, files) {
+  const count = buckets.flat().length
+  console.log(count === 0 ? 'Alle Dateien sind schon bei Cloudflare.' : `${count} neue oder geänderte Dateien werden hochgeladen.`)
+  // Without anything to send, the permission is already the confirmation.
+  let confirmation = count === 0 ? jwt : null
+  const queue = [...buckets]
   await Promise.all(
     Array.from({ length: PARALLEL_UPLOADS }, async () => {
-      for (let hash = queue.pop(); hash; hash = queue.pop()) {
-        await request(`${platform}/api/deploy/files/${hash}`, {
-          method: 'PUT',
-          headers: { ...authorization, 'Content-Type': 'application/octet-stream' },
-          body: readFileSync(join(target, names.get(hash))),
-        })
+      for (let bucket = queue.pop(); bucket; bucket = queue.pop()) {
+        const body = new FormData()
+        for (const hash of bucket) {
+          const name = files.get(hash)
+          body.set(hash, new File([readFileSync(join(target, name)).toString('base64')], hash, { type: contentType(name) }))
+        }
+        const response = await request(uploadUrl, { method: 'POST', headers: { Authorization: `Bearer ${jwt}` }, body })
+        // Comes with whichever part arrives last.
+        confirmation = (await response.json()).result?.jwt ?? confirmation
       }
     }),
   )
-  await request(`${platform}/api/deploy/finish`, { method: 'POST', headers: { ...authorization, 'Content-Type': 'application/json' } })
-  console.log(`✔ Online: ${platform}/${path}/`)
+  if (!confirmation) throw new DeployError('Cloudflare hat den Empfang der Dateien nicht bestätigt. Bitte noch einmal starten.')
+  return confirmation
+}
+
+/**
+ * Opens the project the way a stranger would and makes sure that the check of the platform answers.
+ * Returns "checked", "open" if the files come without it, or "unknown" if the address does not work yet.
+ */
+async function probe(address) {
+  let result = 'unknown'
+  for (const end = Date.now() + PROBE_SECONDS * 1000; Date.now() < end; await new Promise((done) => setTimeout(done, 2000))) {
+    // Another address every time, so that no cache answers.
+    const response = await fetch(`${address}/?probe=${Date.now()}`, { redirect: 'manual', headers: { Accept: 'text/html' } }).catch(() => null)
+    if (response?.headers.has(CHECK_HEADER)) return 'checked'
+    // While an address is new, Cloudflare answers with errors.
+    result = response?.ok ? 'open' : 'unknown'
+  }
+  return result
+}
+
+async function uploadProject(platform, path, target) {
+  const { headers, redirects, manifest, files, notFound } = describeFiles(target)
+  const query = `?path=${encodeURIComponent(path)}`
+  const asRun = async () => ({ Authorization: `Bearer ${await workflowToken(platform)}`, 'Content-Type': 'application/json' })
+  const started = await request(`${platform}/api/deploy${query}`, {
+    method: 'POST',
+    headers: await asRun(),
+    body: JSON.stringify({ manifest }),
+  })
+  const { token, uploadUrl, cloudflare } = await started.json()
+
+  const confirmation = await sendFiles(uploadUrl, cloudflare.result, target, files)
+  const finished = await request(`${platform}/api/deploy/finish`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ files: confirmation, notFound, headers, redirects }),
+  })
+  const { address } = await finished.json()
+
+  const state = await probe(address)
+  if (state === 'open') {
+    await request(`${platform}/api/deploy/withdraw${query}`, { method: 'POST', headers: await asRun() })
+    throw new DeployError(`${address} hat Dateien ohne Zugangsprüfung ausgeliefert und wurde deshalb abgeschaltet.`)
+  }
+  if (state === 'unknown') console.log(`Hinweis: ${address} antwortet noch nicht. Bei einer neuen Adresse kann das ein paar Minuten dauern.`)
+  console.log(`✔ Online: ${platform}/${path}/ (${address})`)
 }
 
 function platformAddress() {
@@ -375,18 +403,17 @@ const steps = {
       }
     }),
 
-  check: ({ path, script, output }) =>
+  check: ({ script, output }) =>
     inWorkspace((workspace) => {
-      if (!path) throw new DeployError('Bitte den Pfad auf der Plattform angeben: check --path=mein-projekt')
-      buildProject({ path, script, output }, workspace, null)
-      for (const file of describeFiles(workspace).files.slice(0, 50)) console.log(`  /${path}/${file.path}`)
+      buildProject({ script, output }, workspace, null)
+      for (const path of Object.keys(describeFiles(workspace).manifest).slice(0, 50)) console.log(`  ${path}`)
     }),
 }
 
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { path: { type: 'string' }, script: { type: 'string' }, output: { type: 'string' } },
+    options: { script: { type: 'string' }, output: { type: 'string' } },
   })
   const step = steps[positionals[0]]
   if (!step) throw new DeployError(`Unbekannter Schritt. Möglich sind: ${Object.keys(steps).join(', ')}.`)
