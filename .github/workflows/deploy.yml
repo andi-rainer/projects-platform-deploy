@@ -1,0 +1,92 @@
+# Called by the workflow of a connected project, see README.md.
+name: Deploy to Projects-Platform
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: Address of the platform, such as https://projects.example.workers.dev
+        type: string
+        required: true
+      node-version:
+        description: Node.js version for the build
+        type: string
+        default: lts/*
+
+# Every job states what it needs. Only jobs that run no code of the project may request a token.
+permissions: {}
+
+jobs:
+  settings:
+    name: Settings
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    outputs:
+      projects: ${{ steps.settings.outputs.projects }}
+    steps:
+      - &scripts
+        name: Get the scripts that belong to this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: action
+          persist-credentials: false
+      - id: settings
+        name: Ask the platform for the settings
+        run: node action/deploy.mjs settings
+        env:
+          PLATFORM: ${{ inputs.platform }}
+
+  build:
+    name: Build
+    needs: settings
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - *scripts
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+      - name: Build
+        working-directory: project
+        run: node ../action/deploy.mjs build
+        env:
+          PROJECTS: ${{ needs.settings.outputs.projects }}
+          ARCHIVE: ${{ runner.temp }}/files.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: projects-platform
+          path: ${{ runner.temp }}/files.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  upload:
+    name: Upload
+    needs: [settings, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    steps:
+      - *scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: projects-platform
+          path: ${{ runner.temp }}/files
+      - name: Upload
+        run: node action/deploy.mjs upload
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          PROJECTS: ${{ needs.settings.outputs.projects }}
+          ARCHIVE: ${{ runner.temp }}/files/files.tar.gz
