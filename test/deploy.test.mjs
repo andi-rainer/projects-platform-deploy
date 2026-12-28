@@ -3,65 +3,29 @@ import { test } from 'node:test'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { listFiles, parseHeaders, prefixFileReferences, withBasePath } from '../deploy.mjs'
+import { atRoot, contentType, listFiles } from '../deploy.mjs'
 
-test('build tools get the base path', () => {
+test('build tools build for the root of the address', () => {
   const cases = {
-    'vue-tsc --noEmit && vite build': 'vue-tsc --noEmit && vite build --base=/demo/',
-    'vite build --base=./ --mode x && node after.js': 'vite build --base=/demo/ --mode x && node after.js',
+    'vue-tsc --noEmit && vite build': 'vue-tsc --noEmit && vite build --base=/',
+    'vite build --base=/repo/ --mode x && node after.js': 'vite build --base=/ --mode x && node after.js',
     'run-p type-check "build-only {@}" --': 'run-p type-check "build-only {@}" --',
-    'ng build --configuration production': 'ng build --base-href=/demo/ --configuration production',
-    'astro check && astro build': 'astro check && astro build --base=/demo/',
+    'ng build --configuration production': 'ng build --base-href=/ --configuration production',
+    'astro check && astro build': 'astro check && astro build --base=/',
     'nuxt build': 'nuxt generate',
     'next build': 'next build',
   }
   for (const [script, expected] of Object.entries(cases)) {
-    assert.equal(withBasePath(script, '/demo/').replace(/\s+/g, ' ').trim(), expected)
+    assert.equal(atRoot(script).replace(/\s+/g, ' ').trim(), expected)
   }
 })
 
-test('only references to existing files get the prefix', () => {
-  const files = new Set(['logo.png', 'demo/nested.png'])
-  const cases = {
-    '<img src="/logo.png">': '<img src="/demo/logo.png">',
-    'url(/logo.png)': 'url(/demo/logo.png)',
-    '{\\"src\\":\\"/logo.png\\"}': '{\\"src\\":\\"/demo/logo.png\\"}',
-    'fetch("/logo.png?v=1")': 'fetch("/demo/logo.png?v=1")',
-    // Already prefixed, built from a variable, missing or external.
-    '"/demo/logo.png"': '"/demo/logo.png"',
-    'base + "/logo.png"': 'base + "/logo.png"',
-    '`${base}/logo.png`': '`${base}/logo.png`',
-    '"/missing.png"': '"/missing.png"',
-    '"//cdn.example/logo.png"': '"//cdn.example/logo.png"',
-  }
-  for (const [text, expected] of Object.entries(cases)) {
-    assert.equal(prefixFileReferences(text, files, 'demo'), expected)
-  }
-})
-
-test('_headers files are understood', () => {
-  const text = `# Kommentar
-/*
-  X-Frame-Options: DENY
-  Content-Security-Policy: default-src 'none'; img-src data: blob:
-
-/assets/*
-  ! X-Frame-Options
-https://example.com/*
-  X-Robots-Tag: noindex
-`
-  assert.deepEqual(parseHeaders(text), [
-    {
-      path: '/*',
-      set: [
-        ['X-Frame-Options', 'DENY'],
-        ['Content-Security-Policy', "default-src 'none'; img-src data: blob:"],
-      ],
-      unset: [],
-    },
-    { path: '/assets/*', set: [], unset: ['X-Frame-Options'] },
-  ])
-  assert.throws(() => parseHeaders('  X-Ohne: Pfad'), /_headers/)
+test('files get the type browsers insist on', () => {
+  assert.equal(contentType('a/page.html'), 'text/html; charset=utf-8')
+  assert.equal(contentType('app.MJS'), 'text/javascript; charset=utf-8')
+  assert.equal(contentType('logo.svg'), 'image/svg+xml')
+  assert.equal(contentType('CNAME'), 'application/null')
+  assert.equal(contentType('a.constructor'), 'application/null')
 })
 
 test('links are not followed', () => {
