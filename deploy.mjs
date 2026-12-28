@@ -4,7 +4,7 @@
 //
 //   settings  asks the platform which projects belong to this repo and branch
 //   build     installs and builds them and packs the finished files, without any credentials
-//   upload    sends the files to Cloudflare, with a permission from the platform, and never executes them
+//   upload    sends the files to Cloudflare or Vercel, wherever the platform runs, with a permission from the platform, and never executes them
 //
 // To try a build without uploading, run this in the folder of a project:
 // `node deploy.mjs check [--script=…] [--output=…]`
@@ -39,7 +39,9 @@ const SERVER_FRAMEWORKS = [
 const MAX_FILE_SIZE = 25 * 1024 * 1024
 const MAX_FILES = 20_000
 const PARALLEL_UPLOADS = 3
-/** How long Cloudflare may take until a new address works. */
+/** How often Vercel may name missing files, in case it does not name all at once. */
+const VERCEL_ROUNDS = 5
+/** How long the provider may take until a new address works. */
 const PROBE_SECONDS = Number(process.env.PROBE_SECONDS ?? 90)
 /** Set by the check in front of every project, on every answer. */
 const CHECK_HEADER = 'X-Projects-Platform'
@@ -227,7 +229,7 @@ function buildProject({ directory, script, output }, target, installed) {
   }
 }
 
-/** What Cloudflare has to know about the files. Links are skipped, so nothing outside the folder gets in. */
+/** What the provider has to know about the files. Links are skipped, so nothing outside the folder gets in. */
 function describeFiles(target) {
   const special = (name) => {
     const file = join(target, name)
@@ -239,7 +241,7 @@ function describeFiles(target) {
   const redirects = special('_redirects')
 
   const names = listFiles(target)
-  if (names.length > MAX_FILES) throw new DeployError(`Mehr als ${MAX_FILES.toLocaleString('de')} Dateien nimmt Cloudflare nicht an.`)
+  if (names.length > MAX_FILES) throw new DeployError(`Mehr als ${MAX_FILES.toLocaleString('de')} Dateien sind nicht möglich.`)
   const manifest = {}
   const files = new Map()
   for (const name of names) {
@@ -275,10 +277,21 @@ async function request(url, init, attempts = 4) {
     if (!temporary || attempt === attempts) {
       const body = response instanceof Response ? await response.json().catch(() => null) : null
       const details = [...Object.values(body?.fields ?? {}), ...(body?.errors ?? []).map(({ message }) => message)].join(' ')
-      throw new DeployError([body?.error ?? `Keine Antwort von ${new URL(url).host} (${response.status ?? response.message}).`, details].join(' ').trim())
+      // Vercel wraps its message in an object.
+      throw new DeployError([body?.error?.message ?? body?.error ?? `Keine Antwort von ${new URL(url).host} (${response.status ?? response.message}).`, details].join(' ').trim())
     }
     await new Promise((done) => setTimeout(done, 500 * 2 ** attempt))
   }
+}
+
+/** Runs a few tasks at the same time until none is left. */
+async function inParallel(tasks, run) {
+  const queue = [...tasks]
+  await Promise.all(
+    Array.from({ length: PARALLEL_UPLOADS }, async () => {
+      while (queue.length > 0) await run(queue.pop())
+    }),
+  )
 }
 
 /** Sends the files Cloudflare does not have yet and returns its confirmation that all have arrived. */
@@ -287,23 +300,47 @@ async function sendFiles(uploadUrl, { jwt, buckets }, target, files) {
   console.log(count === 0 ? 'Alle Dateien sind schon bei Cloudflare.' : `${count} neue oder geänderte Dateien werden hochgeladen.`)
   // Without anything to send, the permission is already the confirmation.
   let confirmation = count === 0 ? jwt : null
-  const queue = [...buckets]
-  await Promise.all(
-    Array.from({ length: PARALLEL_UPLOADS }, async () => {
-      for (let bucket = queue.pop(); bucket; bucket = queue.pop()) {
-        const body = new FormData()
-        for (const hash of bucket) {
-          const name = files.get(hash)
-          body.set(hash, new File([readFileSync(join(target, name)).toString('base64')], hash, { type: contentType(name) }))
-        }
-        const response = await request(uploadUrl, { method: 'POST', headers: { Authorization: `Bearer ${jwt}` }, body })
-        // Comes with whichever part arrives last.
-        confirmation = (await response.json()).result?.jwt ?? confirmation
-      }
-    }),
-  )
+  await inParallel(buckets, async (bucket) => {
+    const body = new FormData()
+    for (const hash of bucket) {
+      const name = files.get(hash)
+      body.set(hash, new File([readFileSync(join(target, name)).toString('base64')], hash, { type: contentType(name) }))
+    }
+    const response = await request(uploadUrl, { method: 'POST', headers: { Authorization: `Bearer ${jwt}` }, body })
+    // Comes with whichever part arrives last.
+    confirmation = (await response.json()).result?.jwt ?? confirmation
+  })
   if (!confirmation) throw new DeployError('Cloudflare hat den Empfang der Dateien nicht bestätigt. Bitte noch einmal starten.')
   return confirmation
+}
+
+/**
+ * Vercel only says which files it needs once it knows all of them. So the platform is asked to publish
+ * first, and again after the missing files have been sent.
+ */
+async function publishOnVercel({ uploadUrl, token }, target, manifest, finish) {
+  const list = []
+  const names = new Map()
+  for (const [path, { size }] of Object.entries(manifest)) {
+    const name = path.slice(1)
+    const sha = createHash('sha1').update(readFileSync(join(target, name))).digest('hex')
+    list.push([name, sha, size])
+    names.set(sha, name)
+  }
+  for (let round = 0; round < VERCEL_ROUNDS; round++) {
+    const result = await finish(JSON.stringify(list))
+    if (!result.missing) return result
+    console.log(`${result.missing.length} neue oder geänderte Dateien werden hochgeladen.`)
+    await inParallel(result.missing, async (sha) => {
+      if (!names.has(sha)) throw new DeployError('Vercel fragt nach einer Datei, die nicht zum Projekt gehört.')
+      await request(uploadUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream', 'x-vercel-digest': sha },
+        body: readFileSync(join(target, names.get(sha))),
+      })
+    })
+  }
+  throw new DeployError('Vercel hat nicht alle Dateien angenommen. Bitte noch einmal starten.')
 }
 
 /**
@@ -316,7 +353,7 @@ async function probe(address) {
     // Another address every time, so that no cache answers.
     const response = await fetch(`${address}/?probe=${Date.now()}`, { redirect: 'manual', headers: { Accept: 'text/html' } }).catch(() => null)
     if (response?.headers.has(CHECK_HEADER)) return 'checked'
-    // While an address is new, Cloudflare answers with errors.
+    // While an address is new, the provider answers with errors.
     result = response?.ok ? 'open' : 'unknown'
   }
   return result
@@ -331,15 +368,19 @@ async function uploadProject(platform, path, target) {
     headers: await asRun(),
     body: JSON.stringify({ manifest }),
   })
-  const { token, uploadUrl, cloudflare } = await started.json()
+  const { token, uploadUrl, cloudflare, vercel } = await started.json()
 
-  const confirmation = await sendFiles(uploadUrl, cloudflare.result, target, files)
-  const finished = await request(`${platform}/api/deploy/finish`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ files: confirmation, notFound, headers, redirects }),
-  })
-  const { address } = await finished.json()
+  const finish = async (proof) => {
+    const finished = await request(`${platform}/api/deploy/finish`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: proof, notFound, headers, redirects }),
+    })
+    return finished.json()
+  }
+  const { address } = vercel
+    ? await publishOnVercel(vercel, target, manifest, finish)
+    : await finish(await sendFiles(uploadUrl, cloudflare.result, target, files))
 
   const state = await probe(address)
   if (state === 'open') {
