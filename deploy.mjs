@@ -6,6 +6,10 @@
 //   build     installs and builds them and packs the finished files, without any credentials
 //   upload    sends the files to Cloudflare or Vercel, wherever the platform runs, with a permission from the platform, and never executes them
 //
+// AI agents use a fourth one for previews without a repo. The platform gives them the complete command:
+//
+//   preview   uploads a finished folder, with a token that is good for this one upload
+//
 // To try a build without uploading, run this in the folder of a project:
 // `node deploy.mjs check [--script=…] [--output=…]`
 import { spawnSync } from 'node:child_process'
@@ -193,6 +197,16 @@ function build(manifest, script, output, packageManager, undo) {
   if ('nuxt' in dependencies) return '.output/public'
 }
 
+/** Leaves out hidden files, which may hold secrets, and dependencies. */
+function copyFiles(source, target, { followLinks = true } = {}) {
+  cpSync(source, target, {
+    recursive: true,
+    dereference: followLinks,
+    filter: (path) => path === source || !/^(\.(?!well-known$)|node_modules$)/.test(basename(path)),
+  })
+  console.log(`\n${listFiles(target).length} Dateien aus "${source}".`)
+}
+
 /** Builds one project and copies its finished files to the target folder. */
 function buildProject({ directory, script, output }, target, installed) {
   const root = process.cwd()
@@ -216,13 +230,7 @@ function buildProject({ directory, script, output }, target, installed) {
       output ||= known
     }
 
-    const source = resolve(findOutput(output))
-    cpSync(source, target, {
-      recursive: true,
-      dereference: true,
-      filter: (path) => path === source || !/^(\.(?!well-known$)|node_modules$)/.test(basename(path)),
-    })
-    console.log(`\n${listFiles(target).length} Dateien aus "${source}".`)
+    copyFiles(resolve(findOutput(output)), target)
   } finally {
     for (const step of undo.reverse()) step()
     process.chdir(root)
@@ -359,16 +367,13 @@ async function probe(address) {
   return result
 }
 
-async function uploadProject(platform, path, target) {
+/**
+ * Sends the files and publishes them. Returns the platform's answer, and `open` if the address turned out
+ * to deliver files without the check.
+ */
+async function publish(platform, target, start) {
   const { headers, redirects, manifest, files, notFound } = describeFiles(target)
-  const query = `?path=${encodeURIComponent(path)}`
-  const asRun = async () => ({ Authorization: `Bearer ${await workflowToken(platform)}`, 'Content-Type': 'application/json' })
-  const started = await request(`${platform}/api/deploy${query}`, {
-    method: 'POST',
-    headers: await asRun(),
-    body: JSON.stringify({ manifest }),
-  })
-  const { token, uploadUrl, cloudflare, vercel } = await started.json()
+  const { token, uploadUrl, cloudflare, vercel } = await start(JSON.stringify({ manifest }))
 
   const finish = async (proof) => {
     const finished = await request(`${platform}/api/deploy/finish`, {
@@ -378,22 +383,48 @@ async function uploadProject(platform, path, target) {
     })
     return finished.json()
   }
-  const { address } = vercel
+  const result = vercel
     ? await publishOnVercel(vercel, target, manifest, finish)
     : await finish(await sendFiles(uploadUrl, cloudflare.result, target, files))
 
-  const state = await probe(address)
-  if (state === 'open') {
+  const state = await probe(result.address)
+  if (state === 'unknown') console.log(`Hinweis: ${result.address} antwortet noch nicht. Bei einer neuen Adresse kann das ein paar Minuten dauern.`)
+  return { ...result, open: state === 'open' }
+}
+
+const failOpen = (address) => {
+  throw new DeployError(`${address} hat Dateien ohne Zugangsprüfung ausgeliefert und wurde deshalb abgeschaltet.`)
+}
+
+async function uploadProject(platform, path, target) {
+  const query = `?path=${encodeURIComponent(path)}`
+  const asRun = async () => ({ Authorization: `Bearer ${await workflowToken(platform)}`, 'Content-Type': 'application/json' })
+  const { address, open } = await publish(platform, target, async (body) =>
+    (await request(`${platform}/api/deploy${query}`, { method: 'POST', headers: await asRun(), body })).json(),
+  )
+  if (open) {
     await request(`${platform}/api/deploy/withdraw${query}`, { method: 'POST', headers: await asRun() })
-    throw new DeployError(`${address} hat Dateien ohne Zugangsprüfung ausgeliefert und wurde deshalb abgeschaltet.`)
+    failOpen(address)
   }
-  if (state === 'unknown') console.log(`Hinweis: ${address} antwortet noch nicht. Bei einer neuen Adresse kann das ein paar Minuten dauern.`)
   console.log(`✔ Online: ${platform}/${path}/ (${address})`)
+}
+
+async function uploadPreview(platform, token, target) {
+  const authorize = (value) => ({ Authorization: `Bearer ${value}`, 'Content-Type': 'application/json' })
+  const { address, open, withdrawToken } = await publish(platform, target, async (body) => ({
+    ...(await (await request(`${platform}/api/deploy/preview`, { method: 'POST', headers: authorize(token), body })).json()),
+    token,
+  }))
+  if (open) {
+    await request(`${platform}/api/deploy/preview/withdraw`, { method: 'POST', headers: authorize(withdrawToken) })
+    failOpen(address)
+  }
+  console.log(`✔ Preview online: ${address}`)
 }
 
 function platformAddress() {
   const address = process.env.PLATFORM ?? ''
-  if (!/^https?:\/\//.test(address)) throw new DeployError('Die Eingabe "platform" braucht die Adresse der Plattform.')
+  if (!/^https?:\/\//.test(address)) throw new DeployError('Die Eingabe "platform" (PLATFORM) braucht die Adresse der Plattform.')
   return new URL(address).origin
 }
 
@@ -444,6 +475,18 @@ const steps = {
       }
     }),
 
+  preview: (_, folder) =>
+    inWorkspace(async (workspace) => {
+      const token = process.env.UPLOAD_TOKEN
+      if (!token) throw new DeployError('Es fehlt UPLOAD_TOKEN. Den Befehl dafür gibt die Plattform aus.')
+      if (!folder || !existsSync(join(folder, 'index.html'))) {
+        throw new DeployError(`Im Ordner "${folder ?? ''}" liegt keine index.html. Gib den Ordner mit dem fertigen Build an, z. B. dist.`)
+      }
+      // Links could lead out of the folder, and here nobody has reviewed them in a repo.
+      copyFiles(resolve(folder), workspace, { followLinks: false })
+      await uploadPreview(platformAddress(), token, workspace)
+    }),
+
   check: ({ script, output }) =>
     inWorkspace((workspace) => {
       buildProject({ script, output }, workspace, null)
@@ -458,7 +501,7 @@ async function main() {
   })
   const step = steps[positionals[0]]
   if (!step) throw new DeployError(`Unbekannter Schritt. Möglich sind: ${Object.keys(steps).join(', ')}.`)
-  await step(values)
+  await step(values, positionals[1])
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -55,6 +55,17 @@ Ordner, Build-Skript und Ausgabeordner stehen in der Verwaltung der Plattform, n
   Projekts hochzuladen. Sie gilt höchstens eine Stunde.
 - Verwendete Actions sind auf Commits festgelegt.
 
+## Preview ohne Repo
+
+AI Agents können über den MCP-Server der Plattform auch einen fertigen Ordner hochladen. Den ganzen Befehl samt
+`UPLOAD_TOKEN` gibt die Plattform aus. Das Token gilt für diesen einen Upload und höchstens eine Stunde:
+
+```sh
+PLATFORM=https://projects.example.workers.dev UPLOAD_TOKEN=… node deploy.mjs preview dist
+```
+
+Versteckte Dateien und `node_modules` werden nicht hochgeladen.
+
 ## Lokal ausprobieren
 
 Im Ordner eines Projekts mit installierten Abhängigkeiten:
@@ -74,4 +85,5 @@ zur Plattform, kommt ihr Commit dort in die Liste der veralteten. „Neu bauen�
 
 Version 2 gehört zu Plattformen, die jedes Projekt als eigenen Worker betreiben. Projekte laufen damit unter der Wurzel
 einer eigenen Adresse, Pfade in Dateien werden nicht mehr umgeschrieben. `_headers` und `_redirects` liest Cloudflare
-selbst. Ab Version 2.1 gehen auch Plattformen auf Vercel, dort setzt die Plattform beide Dateien um.
+selbst. Ab Version 2.1 gehen auch Plattformen auf Vercel, dort setzt die Plattform beide Dateien um. Version 2.2
+ergänzt `preview`, für verbundene Repos ändert sie nichts.
