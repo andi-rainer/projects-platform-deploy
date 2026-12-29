@@ -238,6 +238,21 @@ test('Astro with a server becomes a single file next to its assets', async () =>
   rmSync(repo, { recursive: true })
 })
 
+test('Astro without a page for the server stays static', async () => {
+  const env = astroProject({ ASSETS: { type: 'assets' } })
+  const script = join(repo, 'app', 'build.js')
+  writeFileSync(
+    script,
+    `${readFileSync(script, 'utf8')}
+      fs.rmSync('.cloudflare/output/v1/workers/default/bundle', { recursive: true })
+      fs.writeFileSync('.cloudflare/output/v1/workers/default/assets/index.html', 'static')`,
+  )
+  const build = await step('build', env)
+  assert.equal(build.code, 0, build.output)
+  assert.doesNotMatch(build.output, /wrangler/)
+  rmSync(repo, { recursive: true })
+})
+
 test('Astro hears which bindings the platform does not have', async () => {
   const { code, output } = await step('build', astroProject({ ASSETS: { type: 'assets' }, SESSION: { type: 'kv' } }))
   assert.equal(code, 1)

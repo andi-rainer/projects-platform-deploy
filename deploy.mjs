@@ -47,6 +47,8 @@ const MAX_FILES = 20_000
 const MAX_SERVER_SIZE = 25 * 1024 * 1024
 /** For the Workers of projects with a server. The code is built for exactly this date. */
 const COMPATIBILITY_DATE = '2026-12-17'
+/** The platform sets these for every Worker with a server, and no others. */
+const PLATFORM_FLAGS = ['nodejs_compat', 'global_fetch_strictly_public']
 /** Adapter, configuration and Worker for Next.js, installed into a folder of their own. */
 const NEXT_TOOLS = join(dirname(fileURLToPath(import.meta.url)), 'next')
 /** The Worker around the one that Astro builds. */
@@ -189,7 +191,7 @@ function packNextServer(server, undo) {
       name: 'server',
       main: join(output, 'entry.mjs'),
       compatibility_date: COMPATIBILITY_DATE,
-      compatibility_flags: ['nodejs_compat', 'global_fetch_strictly_public'],
+      compatibility_flags: PLATFORM_FLAGS,
       assets: { directory: join(output, 'assets'), binding: 'ASSETS', run_worker_first: true, html_handling: 'none', not_found_handling: 'none' },
       durable_objects: { bindings: [{ name: 'PROJECT_CACHE', class_name: 'ProjectCache' }] },
       migrations: [{ tag: 'v1', new_sqlite_classes: ['ProjectCache'] }],
@@ -219,13 +221,14 @@ function packAstroServer(server, undo) {
   if (missing.length > 0) {
     throw new DeployError(`Astro erwartet ${missing.join(', ')} von Cloudflare, das bietet die Plattform nicht. In astro.config "session: false" und "imageService: 'passthrough'" setzen.`)
   }
+  const unknownFlags = compatibilityFlags.filter((flag) => !PLATFORM_FLAGS.includes(flag))
+  if (unknownFlags.length > 0) console.log(`Hinweis: Diese Einstellungen für Cloudflare übernimmt die Plattform nicht: ${unknownFlags.join(', ')}.`)
   const tools = mkdtempSync(join(tmpdir(), 'projects-platform-astro-'))
   undo.push(() => rmSync(tools, { recursive: true, force: true }))
   cpSync(NEXT_TOOLS, tools, { recursive: true, filter: (path) => basename(path) !== 'node_modules' })
   cpSync(join(ASTRO_TOOLS, 'worker.mjs'), join(tools, 'entry.mjs'))
+  cpSync(join(ASTRO_TOOLS, 'pages.mjs'), join(tools, 'pages.mjs'))
   cpSync(join(ASTRO_OUTPUT, 'bundle'), join(tools, 'bundle'), { recursive: true })
-  const modules = listFiles(join(tools, 'bundle')).filter((name) => /\.m?js$/.test(name))
-  writeFileSync(join(tools, 'preload.mjs'), modules.map((name) => `import ${JSON.stringify(`./bundle/${name}`)}\n`).join(''))
   run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: tools })
   const config = join(tools, 'wrangler.json')
   writeFileSync(
@@ -234,7 +237,7 @@ function packAstroServer(server, undo) {
       name: 'server',
       main: join(tools, 'entry.mjs'),
       compatibility_date: COMPATIBILITY_DATE,
-      compatibility_flags: [...new Set(['nodejs_compat', 'global_fetch_strictly_public', ...compatibilityFlags])],
+      compatibility_flags: PLATFORM_FLAGS,
       durable_objects: { bindings: [{ name: 'PROJECT_CACHE', class_name: 'ProjectCache' }] },
       migrations: [{ tag: 'v1', new_sqlite_classes: ['ProjectCache'] }],
     }),
@@ -309,7 +312,11 @@ function build(manifest, script, output, { name: packageManager, directory }, se
     env: { ...env, NUXT_APP_BASE_URL: '/', PUBLIC_URL: '' },
   })
   if (nextOnServer && !existsSync('out/index.html')) return packNextServer(server, undo)
-  if (server && !output && existsSync(join(ASTRO_OUTPUT, 'worker.config.json'))) return packAstroServer(server, undo)
+  if (!output && existsSync(join(ASTRO_OUTPUT, 'assets'))) {
+    // Without a page for the server the adapter leaves only files.
+    if (!existsSync(join(ASTRO_OUTPUT, 'bundle'))) return join(ASTRO_OUTPUT, 'assets')
+    if (server) return packAstroServer(server, undo)
+  }
   if ('next' in dependencies) return 'out'
   if ('nuxt' in dependencies) return '.output/public'
 }
