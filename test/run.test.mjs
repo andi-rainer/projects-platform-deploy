@@ -206,6 +206,45 @@ test('code for a server goes to the platform, never among the files', async () =
   rmSync(repo, { recursive: true })
 })
 
+/** Leaves the same behind as Astro with @astrojs/cloudflare. */
+function astroProject(bindings) {
+  const output = '.cloudflare/output/v1/workers/default'
+  writeFileSync(
+    join(repo, 'app', 'build.js'),
+    `
+      const fs = require('fs')
+      fs.mkdirSync('${output}/bundle/chunks', { recursive: true })
+      fs.mkdirSync('${output}/assets', { recursive: true })
+      fs.writeFileSync('${output}/worker.config.json', '${JSON.stringify({ env: bindings })}')
+      fs.writeFileSync('${output}/bundle/entry.mjs', 'import { page } from "./chunks/page.mjs"; export default { fetch: () => new Response(page) }')
+      fs.writeFileSync('${output}/bundle/chunks/page.mjs', 'export const page = "from the server"')
+      fs.writeFileSync('${output}/assets/style.css', 'body{}')`,
+  )
+  return { PROJECTS: JSON.stringify([{ ...PROJECT, server: true }]), ARCHIVE: join(repo, 'files.tar.gz') }
+}
+
+test('Astro with a server becomes a single file next to its assets', async () => {
+  const env = astroProject({ ASSETS: { type: 'assets' } })
+  const build = await step('build', env)
+  assert.equal(build.code, 0, build.output)
+  const upload = await step('upload', { ...github(), PLATFORM: origin, ...env })
+  assert.equal(upload.code, 0, upload.output)
+  assert.equal(started.server, '1')
+  assert.deepEqual(Object.keys(started.manifest), ['/style.css'])
+  assert.deepEqual(finished.modules.map(({ name }) => name), ['entry.js'])
+  assert.match(finished.code, /from the server/)
+  // The platform refuses a Worker without it.
+  assert.match(finished.code, /as ProjectCache/)
+  rmSync(repo, { recursive: true })
+})
+
+test('Astro hears which bindings the platform does not have', async () => {
+  const { code, output } = await step('build', astroProject({ ASSETS: { type: 'assets' }, SESSION: { type: 'kv' } }))
+  assert.equal(code, 1)
+  assert.match(output, /::error::Astro erwartet SESSION/)
+  rmSync(repo, { recursive: true })
+})
+
 test('nothing is sent again that Cloudflare already has', async () => {
   known = true
   const upload = await step('upload', await archivePage())

@@ -77,6 +77,20 @@ Der fertige Code darf 25 MB groß sein.
 Bei einer neuen Version von OpenNext die unterstützten Versionen in `runsOnServer` mit dessen `peerDependencies`
 abgleichen und einen Build mit `check --server` ausprobieren.
 
+## Astro mit Server
+
+Rendert ein Astro-Projekt mit [`@astrojs/cloudflare`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/) auf
+dem Server, bekommt es auf Cloudflare ebenfalls einen Worker. `astro/worker.mjs` ist sein Einstieg, Wrangler bündelt alles
+zu einer Datei. Die Plattform bietet weder KV noch Images an, deshalb gehört in `astro.config.mjs`:
+
+```js
+output: 'server',
+session: false,
+adapter: cloudflare({ imageService: 'passthrough' }),
+```
+
+Ohne diesen Adapter oder mit eingetragenem Ausgabeordner bleibt Astro statisch.
+
 ## Preview ohne Repo
 
 AI Agents können über den MCP-Server der Plattform auch einen fertigen Ordner hochladen. Den ganzen Befehl samt
