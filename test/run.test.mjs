@@ -28,14 +28,15 @@ before(async () => {
   server = createServer(async (request, response) => {
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
-    const body = Buffer.concat(chunks).toString()
+    const bytes = Buffer.concat(chunks)
+    const body = bytes.toString()
     const { pathname, searchParams } = new URL(request.url, origin)
     const answer = (value, status = 200) => response.writeHead(status).end(JSON.stringify(value))
     if (pathname === '/token') return answer({ value: `for ${searchParams.get('audience')}` })
     if (refuse) return answer({ error: 'Kein Projekt ist mit diesem Repo verbunden.' }, 403)
     if (pathname === '/api/deploy/projects') return answer([PROJECT])
     if (pathname === '/api/deploy' || pathname === '/api/deploy/preview') {
-      started = { ...JSON.parse(body), path: searchParams.get('path'), authorization: request.headers.authorization }
+      started = { ...JSON.parse(body), path: searchParams.get('path'), server: searchParams.get('server'), authorization: request.headers.authorization }
       const hashes = [...new Set(Object.values(started.manifest).map(({ hash }) => hash))]
       const buckets = known ? [] : hashes.map((hash) => [hash])
       if (onVercel) return answer({ token: 'upload', vercel: { uploadUrl: `${origin}/vercel?teamId=team`, token: 'only this project' } }, 201)
@@ -65,6 +66,11 @@ before(async () => {
         if (missing.length > 0) return answer({ missing })
       }
       return answer({ address: `${origin}/site`, withdrawToken: 'take back' })
+    }
+    if (pathname === '/api/deploy/finish/server') {
+      const size = Number(request.headers['x-settings-size'])
+      finished = { ...JSON.parse(bytes.subarray(0, size)), code: bytes.subarray(size).toString(), authorization: request.headers.authorization }
+      return answer({ address: `${origin}/site` })
     }
     if (pathname === '/api/deploy/withdraw') {
       withdrawn = searchParams.get('path')
@@ -180,6 +186,25 @@ async function archivePage(page = 'page') {
   await new Promise((done) => spawn('tar', ['-czf', ARCHIVE, '-C', join(repo, 'files'), '.']).on('close', done))
   return { ...github(), PLATFORM: origin, PROJECTS: JSON.stringify([PROJECT]), ARCHIVE }
 }
+
+test('code for a server goes to the platform, never among the files', async () => {
+  mkdirSync(join(repo, 'files', '0-server'), { recursive: true })
+  writeFileSync(join(repo, 'files', '0-server', 'entry.js'), 'export default "ü"')
+  const upload = await step('upload', await archivePage())
+  assert.equal(upload.code, 0, upload.output)
+  assert.equal(started.server, '1')
+  assert.deepEqual(Object.keys(started.manifest), ['/index.html'])
+  assert.deepEqual(finished, {
+    files: 'all there',
+    headers: '',
+    redirects: '',
+    compatibilityDate: '2026-12-17',
+    modules: [{ name: 'entry.js', size: 19 }],
+    code: 'export default "ü"',
+    authorization: 'Bearer upload',
+  })
+  rmSync(repo, { recursive: true })
+})
 
 test('nothing is sent again that Cloudflare already has', async () => {
   known = true

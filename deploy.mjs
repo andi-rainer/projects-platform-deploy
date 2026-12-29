@@ -11,13 +11,14 @@
 //   preview   uploads a finished folder, with a token that is good for this one upload
 //
 // To try a build without uploading, run this in the folder of a project:
-// `node deploy.mjs check [--script=…] [--output=…]`
+// `node deploy.mjs check [--script=…] [--output=…] [--server]`
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const OUTPUT_DIRS = ['dist', 'build', 'out', '.output/public', 'public', 'web', 'www', 'site']
@@ -42,6 +43,12 @@ const SERVER_FRAMEWORKS = [
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024
 const MAX_FILES = 20_000
+/** What the platform can pass on. */
+const MAX_SERVER_SIZE = 25 * 1024 * 1024
+/** For the Workers of projects with a server. The code is built for exactly this date. */
+const COMPATIBILITY_DATE = '2026-12-17'
+/** Adapter, configuration and Worker for Next.js, installed into a folder of their own. */
+const NEXT_TOOLS = join(dirname(fileURLToPath(import.meta.url)), 'next')
 const PARALLEL_UPLOADS = 3
 /** How often Vercel may name missing files, in case it does not name all at once. */
 const VERCEL_ROUNDS = 5
@@ -121,8 +128,11 @@ function findOutput(preferred) {
   )
 }
 
-/** Next.js has no flags for this, so its config is wrapped for the duration of the build. */
-function wrapNextConfig(undo) {
+/**
+ * Next.js has no flags for this, so its config is wrapped for the duration of the build. With `server` only
+ * projects that ask for a static export themselves get one.
+ */
+function wrapNextConfig(undo, server) {
   const existing = NEXT_CONFIGS.find((name) => existsSync(name))
   const original = existing && existing.replace('next.config', 'next.config.original')
   if (existing) renameSync(existing, original)
@@ -131,13 +141,14 @@ function wrapNextConfig(undo) {
     `${original ? `import original from './${original}'` : 'const original = {}'}
 export default async (phase, context) => {
   const config = typeof original === 'function' ? await original(phase, context) : original
+  const output = ${server} && config.output !== 'export' ? 'standalone' : 'export'
   return {
     ...config,
-    output: 'export',
+    output,
     distDir: '.next',
     basePath: '',
     assetPrefix: undefined,
-    images: { ...config.images, unoptimized: true },
+    images: { ...config.images, unoptimized: output === 'export' || !config.images?.loaderFile },
   }
 }
 `,
@@ -146,6 +157,55 @@ export default async (phase, context) => {
     rmSync('next.config.mjs')
     if (existing) renameSync(original, existing)
   })
+}
+
+/** The versions the adapter knows, see peerDependencies of @opennextjs/cloudflare. */
+export function runsOnServer(version) {
+  const [major, minor, patch] = version.split(/[.-]/).map(Number)
+  const isSince = (wantedMinor, wantedPatch) => minor > wantedMinor || (minor === wantedMinor && patch >= wantedPatch)
+  return major > 16 || (major === 16 && isSince(5, 2)) || (major === 15 && isSince(5, 31))
+}
+
+/** Turns the finished build of Next.js into the code of a Worker in `server`. Returns the folder with its files. */
+function packNextServer(server, undo) {
+  const output = resolve('.open-next')
+  const tools = mkdtempSync(join(tmpdir(), 'projects-platform-next-'))
+  undo.push(() => {
+    rmSync(tools, { recursive: true, force: true })
+    rmSync(output, { recursive: true, force: true })
+  })
+  cpSync(NEXT_TOOLS, tools, { recursive: true, filter: (path) => basename(path) !== 'node_modules' })
+  run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: tools })
+
+  // Its bindings are only for bundling. The real ones come from the platform.
+  const config = join(tools, 'wrangler.json')
+  writeFileSync(
+    config,
+    JSON.stringify({
+      name: 'server',
+      main: join(output, 'entry.mjs'),
+      compatibility_date: COMPATIBILITY_DATE,
+      compatibility_flags: ['nodejs_compat', 'global_fetch_strictly_public'],
+      assets: { directory: join(output, 'assets'), binding: 'ASSETS', run_worker_first: true, html_handling: 'none', not_found_handling: 'none' },
+      durable_objects: { bindings: [{ name: 'PROJECT_CACHE', class_name: 'ProjectCache' }] },
+      migrations: [{ tag: 'v1', new_sqlite_classes: ['ProjectCache'] }],
+      services: [{ binding: 'WORKER_SELF_REFERENCE', service: 'server' }],
+    }),
+  )
+  const env = { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false', NEXT_TELEMETRY_DISABLED: '1' }
+  const call = (script, args) => run(process.execPath, [join(tools, 'node_modules', script), ...args], { env, shell: false })
+
+  call('@opennextjs/cloudflare/dist/cli/index.js', ['build', '--skipNextBuild', '-c', config, '--openNextConfigPath', join(tools, 'open-next.config.mjs')])
+  cpSync(join(tools, 'worker.mjs'), join(output, 'entry.mjs'))
+  for (const name of ['prepare.mjs', 'storage.mjs']) cpSync(join(tools, name), join(output, name))
+  if (existsSync(join(output, 'cache'))) {
+    cpSync(join(output, 'cache'), join(output, 'assets/cdn-cgi/_next_cache'), { recursive: true })
+  }
+  const bundle = join(tools, 'bundle')
+  call('wrangler/bin/wrangler.js', ['deploy', '-c', config, '--dry-run', '--minify', '--outdir', bundle])
+  mkdirSync(server)
+  for (const name of listFiles(bundle).filter((name) => /\.(js|wasm)$/.test(name))) cpSync(join(bundle, name), join(server, name))
+  return join(output, 'assets')
 }
 
 /** The lockfile may lie further up, e.g. in a monorepo. */
@@ -170,14 +230,14 @@ function install({ name, directory, locked }) {
 }
 
 /** Returns the output folder if the framework determines it. */
-function build(manifest, script, output, packageManager, undo) {
+function build(manifest, script, output, { name: packageManager, directory }, server, undo) {
   // BASE_PATH is for projects that read their path from it.
   const env = { ...process.env, BASE_PATH: '/' }
   const dependencies = { ...manifest.dependencies, ...manifest.devDependencies }
-  const server = SERVER_FRAMEWORKS.find((name) => name in dependencies)
-  if (server) {
+  const framework = SERVER_FRAMEWORKS.find((name) => name in dependencies)
+  if (framework) {
     if (!output) {
-      throw new DeployError(`${server} rendert normalerweise auf einem Server. Den statischen Export einrichten und den Ausgabeordner in der Verwaltung eintragen.`)
+      throw new DeployError(`${framework} rendert normalerweise auf einem Server. Den statischen Export einrichten und den Ausgabeordner in der Verwaltung eintragen.`)
     }
     return run(packageManager, ['run', script], { env })
   }
@@ -188,14 +248,30 @@ function build(manifest, script, output, packageManager, undo) {
   )
   writeFileSync('package.json', JSON.stringify({ ...manifest, scripts }, null, 2))
   undo.push(() => writeFileSync('package.json', source))
-  if ('next' in dependencies) wrapNextConfig(undo)
+  let nextOnServer = false
+  if ('next' in dependencies) {
+    const { version } = createRequire(resolve('package.json'))('next/package.json')
+    // An output folder in the settings means that the project comes as files.
+    nextOnServer = Boolean(server) && !output && runsOnServer(version)
+    if (server && !output && !nextOnServer) {
+      console.log(`Hinweis: Next.js ${version} läuft hier nur als statischer Export. Mit Server geht es ab 15.5.31 oder 16.5.2.`)
+    }
+    wrapNextConfig(undo, nextOnServer)
+    rmSync('out', { recursive: true, force: true })
+    // Where the dependencies lie. The adapter looks for them in the same place.
+    env.NEXT_PRIVATE_OUTPUT_TRACE_ROOT = directory
+  }
 
   run(packageManager, ['run', script], {
     env: { ...env, NUXT_APP_BASE_URL: '/', PUBLIC_URL: '' },
   })
+  if (nextOnServer && !existsSync('out/index.html')) return packNextServer(server, undo)
   if ('next' in dependencies) return 'out'
   if ('nuxt' in dependencies) return '.output/public'
 }
+
+/** Next to the files, so that the two never mix. */
+const serverOf = (target) => `${target}-server`
 
 /** Leaves out hidden files, which may hold secrets, and dependencies. */
 function copyFiles(source, target, { followLinks = true } = {}) {
@@ -207,8 +283,11 @@ function copyFiles(source, target, { followLinks = true } = {}) {
   console.log(`\n${listFiles(target).length} Dateien aus "${source}".`)
 }
 
-/** Builds one project and copies its finished files to the target folder. */
-function buildProject({ directory, script, output }, target, installed) {
+/**
+ * Builds one project and copies its finished files to the target folder. If the platform can run code on a
+ * server and the project has some, it goes to serverOf(target).
+ */
+function buildProject({ directory, script, output, server }, target, installed) {
   const root = process.cwd()
   const undo = []
   try {
@@ -226,11 +305,11 @@ function buildProject({ directory, script, output }, target, installed) {
         install(packageManager)
         installed.add(packageManager.directory)
       }
-      const known = build(manifest, script || 'build', output, packageManager.name, undo)
+      const known = build(manifest, script || 'build', output, packageManager, server && serverOf(target), undo)
       output ||= known
     }
 
-    copyFiles(resolve(findOutput(output)), target)
+    copyFiles(existsSync(serverOf(target)) ? output : resolve(findOutput(output)), target)
   } finally {
     for (const step of undo.reverse()) step()
     process.chdir(root)
@@ -264,6 +343,18 @@ function describeFiles(target) {
   const notFound = names.includes('404.html') ? '404-page' : pages.length === 1 ? 'single-page-application' : 'none'
   console.log(`${names.length} Dateien, unbekannte Pfade: ${notFound}.`)
   return { headers, redirects, manifest, files, notFound }
+}
+
+/** The code of a project with a server, or null. */
+function readServer(target) {
+  const directory = serverOf(target)
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return null
+  const modules = listFiles(directory).map((name) => ({ name, content: readFileSync(join(directory, name)) }))
+  const size = modules.reduce((sum, { content }) => sum + content.length, 0)
+  const megabytes = (size / 1024 / 1024).toLocaleString('de', { maximumFractionDigits: 1 })
+  if (size > MAX_SERVER_SIZE) throw new DeployError(`Der Servercode ist ${megabytes} MB groß, möglich sind 25 MB.`)
+  console.log(`Servercode: ${megabytes} MB.`)
+  return modules
 }
 
 /** Proves to the platform which repo and branch this run belongs to, without a stored secret. */
@@ -373,9 +464,27 @@ async function probe(address) {
  */
 async function publish(platform, target, start) {
   const { headers, redirects, manifest, files, notFound } = describeFiles(target)
-  const { token, uploadUrl, cloudflare, vercel } = await start(JSON.stringify({ manifest }))
+  const modules = readServer(target)
+  const { token, uploadUrl, cloudflare, vercel } = await start(JSON.stringify({ manifest }), Boolean(modules))
 
   const finish = async (proof) => {
+    if (modules) {
+      const settings = Buffer.from(
+        JSON.stringify({
+          files: proof,
+          headers,
+          redirects,
+          compatibilityDate: COMPATIBILITY_DATE,
+          modules: modules.map(({ name, content }) => ({ name, size: content.length })),
+        }),
+      )
+      const finished = await request(`${platform}/api/deploy/finish/server`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream', 'X-Settings-Size': String(settings.length) },
+        body: Buffer.concat([settings, ...modules.map(({ content }) => content)]),
+      })
+      return finished.json()
+    }
     const finished = await request(`${platform}/api/deploy/finish`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -399,8 +508,8 @@ const failOpen = (address) => {
 async function uploadProject(platform, path, target) {
   const query = `?path=${encodeURIComponent(path)}`
   const asRun = async () => ({ Authorization: `Bearer ${await workflowToken(platform)}`, 'Content-Type': 'application/json' })
-  const { address, open } = await publish(platform, target, async (body) =>
-    (await request(`${platform}/api/deploy${query}`, { method: 'POST', headers: await asRun(), body })).json(),
+  const { address, open } = await publish(platform, target, async (body, server) =>
+    (await request(`${platform}/api/deploy${query}${server ? '&server=1' : ''}`, { method: 'POST', headers: await asRun(), body })).json(),
   )
   if (open) {
     await request(`${platform}/api/deploy/withdraw${query}`, { method: 'POST', headers: await asRun() })
@@ -487,17 +596,20 @@ const steps = {
       await uploadPreview(platformAddress(), token, workspace)
     }),
 
-  check: ({ script, output }) =>
+  check: ({ script, output, server }) =>
     inWorkspace((workspace) => {
-      buildProject({ script, output }, workspace, null)
-      for (const path of Object.keys(describeFiles(workspace).manifest).slice(0, 50)) console.log(`  ${path}`)
+      const target = join(workspace, 'files')
+      mkdirSync(target)
+      buildProject({ script, output, server }, target, null)
+      readServer(target)
+      for (const path of Object.keys(describeFiles(target).manifest).slice(0, 50)) console.log(`  ${path}`)
     }),
 }
 
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { script: { type: 'string' }, output: { type: 'string' } },
+    options: { script: { type: 'string' }, output: { type: 'string' }, server: { type: 'boolean' } },
   })
   const step = steps[positionals[0]]
   if (!step) throw new DeployError(`Unbekannter Schritt. Möglich sind: ${Object.keys(steps).join(', ')}.`)
