@@ -34,7 +34,7 @@ before(async () => {
     if (pathname === '/token') return answer({ value: `for ${searchParams.get('audience')}` })
     if (refuse) return answer({ error: 'Kein Projekt ist mit diesem Repo verbunden.' }, 403)
     if (pathname === '/api/deploy/projects') return answer([PROJECT])
-    if (pathname === '/api/deploy') {
+    if (pathname === '/api/deploy' || pathname === '/api/deploy/preview') {
       started = { ...JSON.parse(body), path: searchParams.get('path'), authorization: request.headers.authorization }
       const hashes = [...new Set(Object.values(started.manifest).map(({ hash }) => hash))]
       const buckets = known ? [] : hashes.map((hash) => [hash])
@@ -64,10 +64,14 @@ before(async () => {
         const missing = JSON.parse(finished.files).map(([, sha]) => sha).filter((sha) => !uploaded.some(({ hash }) => hash === sha))
         if (missing.length > 0) return answer({ missing })
       }
-      return answer({ address: `${origin}/site` })
+      return answer({ address: `${origin}/site`, withdrawToken: 'take back' })
     }
     if (pathname === '/api/deploy/withdraw') {
       withdrawn = searchParams.get('path')
+      return response.writeHead(204).end()
+    }
+    if (pathname === '/api/deploy/preview/withdraw') {
+      withdrawn = request.headers.authorization
       return response.writeHead(204).end()
     }
     if (pathname === '/site/') return response.writeHead(200, siteHeaders).end('page')
@@ -105,8 +109,8 @@ beforeEach(() => {
 const github = () => ({ ACTIONS_ID_TOKEN_REQUEST_URL: `${origin}/token?v=1`, ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'secret' })
 
 /** Like a job: gets only the variables the workflow hands to it. */
-function step(name, env) {
-  const child = spawn(process.execPath, [SCRIPT, name], {
+function step(name, env, ...args) {
+  const child = spawn(process.execPath, [SCRIPT, name, ...args], {
     cwd: repo,
     env: { PATH: process.env.PATH, HOME: process.env.HOME, GITHUB_ACTIONS: 'true', ...env },
   })
@@ -221,5 +225,51 @@ test("the platform's explanation shows up on GitHub", async () => {
   const { code, output } = await step('settings', { ...github(), PLATFORM: origin, GITHUB_OUTPUT: join(repo, 'output') })
   assert.equal(code, 1)
   assert.match(output, /::error::Kein Projekt ist mit diesem Repo verbunden/)
+  rmSync(repo, { recursive: true })
+})
+
+function finishedFolder() {
+  mkdirSync(join(repo, 'dist'))
+  writeFileSync(join(repo, 'dist', 'index.html'), 'page')
+  writeFileSync(join(repo, 'dist', '.env'), 'SECRET=1')
+  symlinkSync('/etc/passwd', join(repo, 'dist', 'secret.txt'))
+  return { PLATFORM: origin, UPLOAD_TOKEN: 'one upload' }
+}
+
+test('a preview goes online with the token of the platform and leaves the folder as it is', async () => {
+  const env = finishedFolder()
+  writeFileSync(join(repo, 'dist', '_headers'), '/*\n  X-Test: 1\n')
+  const { code, output } = await step('preview', env, 'dist')
+  assert.equal(code, 0, output)
+  assert.equal(started.authorization, 'Bearer one upload')
+  assert.deepEqual(Object.keys(started.manifest), ['/index.html'])
+  assert.equal(finished.authorization, 'Bearer one upload')
+  assert.match(finished.headers, /X-Test/)
+  assert.ok(readFileSync(join(repo, 'dist', '_headers'), 'utf8'))
+  assert.equal(withdrawn, null)
+  rmSync(repo, { recursive: true })
+})
+
+test('a preview works on Vercel too', async () => {
+  onVercel = true
+  const { code, output } = await step('preview', finishedFolder(), 'dist')
+  assert.equal(code, 0, output)
+  assert.deepEqual(uploaded.map(({ text }) => text), ['page'])
+  rmSync(repo, { recursive: true })
+})
+
+test('a preview that answers without the check is taken offline', async () => {
+  siteHeaders = {}
+  const { code, output } = await step('preview', { ...finishedFolder(), PROBE_SECONDS: '1' }, 'dist')
+  assert.equal(code, 1)
+  assert.match(output, /ohne Zugangsprüfung/)
+  assert.equal(withdrawn, 'Bearer take back')
+  rmSync(repo, { recursive: true })
+})
+
+test('a preview needs a finished folder', async () => {
+  const { code, output } = await step('preview', { PLATFORM: origin, UPLOAD_TOKEN: 'one upload' }, 'app')
+  assert.equal(code, 1)
+  assert.match(output, /keine index\.html/)
   rmSync(repo, { recursive: true })
 })
