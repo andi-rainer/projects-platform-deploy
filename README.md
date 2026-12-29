@@ -55,27 +55,6 @@ Ordner, Build-Skript und Ausgabeordner stehen in der Verwaltung der Plattform, n
   Projekts hochzuladen. Sie gilt höchstens eine Stunde.
 - Verwendete Actions sind auf Commits festgelegt.
 
-## Next.js mit Server
-
-Läuft die Plattform auf Cloudflare, bekommen Projekte mit Next.js einen Server: SSR, Streaming, Route Handler, Middleware,
-Server Actions und ISR. Am Projekt ändert sich dafür nichts. Nach dem normalen `next build` macht
-[OpenNext](https://opennext.js.org/cloudflare) daraus einen Worker, die Dateien dazu liegen in `next/`:
-
-| Datei | Aufgabe |
-| --- | --- |
-| `package.json`, `package-lock.json` | legen die Versionen von OpenNext und Wrangler fest |
-| `open-next.config.mjs`, `cache.mjs`, `storage.mjs` | Cache für ISR, `fetch` und Tags in einem Durable Object des Projekts |
-| `worker.mjs`, `prepare.mjs` | Einstieg des Workers |
-
-Ein statischer Export bleibt es, wenn die Konfiguration `output: 'export'` enthält, in der Verwaltung ein Ausgabeordner
-steht, die Plattform auf Vercel läuft oder Next.js älter ist als 15.5.31 bzw. 16.5.2.
-
-Wrangler bündelt nur und meldet sich nirgends an. Womit der Worker verbunden wird, entscheidet allein die Plattform.
-Der fertige Code darf 25 MB groß sein.
-
-Bei einer neuen Version von OpenNext die unterstützten Versionen in `runsOnServer` mit dessen `peerDependencies`
-abgleichen und einen Build mit `check --server` ausprobieren.
-
 ## Preview ohne Repo
 
 AI Agents können über den MCP-Server der Plattform auch einen fertigen Ordner hochladen. Den ganzen Befehl samt
@@ -95,8 +74,6 @@ Im Ordner eines Projekts mit installierten Abhängigkeiten:
 node /pfad/zu/projects-platform-deploy/deploy.mjs check
 ```
 
-Mit `--server` baut es Next.js wie für eine Plattform auf Cloudflare.
-
 ## Neue Version veröffentlichen
 
 1. Änderung nach `main` bringen, die Tests müssen grün sein.
@@ -109,5 +86,4 @@ zur Plattform, kommt ihr Commit dort in die Liste der veralteten. „Neu bauen�
 Version 2 gehört zu Plattformen, die jedes Projekt als eigenen Worker betreiben. Projekte laufen damit unter der Wurzel
 einer eigenen Adresse, Pfade in Dateien werden nicht mehr umgeschrieben. `_headers` und `_redirects` liest Cloudflare
 selbst. Ab Version 2.1 gehen auch Plattformen auf Vercel, dort setzt die Plattform beide Dateien um. Version 2.2
-ergänzt `preview`, für verbundene Repos ändert sie nichts. Ab Version 2.3 läuft Next.js mit Server, sobald die Plattform
-das anbietet.
+ergänzt `preview`, für verbundene Repos ändert sie nichts.

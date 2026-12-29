@@ -1,9 +1,0 @@
-{
-  "name": "projects-platform-next",
-  "private": true,
-  "description": "What deploy.mjs needs to build Next.js projects with a server, pinned by the lockfile",
-  "dependencies": {
-    "@opennextjs/cloudflare": "1.21.2",
-    "wrangler": "4.177.0"
-  }
-}
