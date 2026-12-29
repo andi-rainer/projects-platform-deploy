@@ -1,5 +1,6 @@
 // The Worker of a Next.js project. It has no address: only the check of the platform can reach it.
 import './prepare.mjs'
+import { rememberAddress } from './own-address.mjs'
 import next from './worker.js'
 // Loaded here already, because starting a Worker may take a second, but answering a request only 10 ms on
 // the free plan. OpenNext itself would wait for the first request.
@@ -31,6 +32,7 @@ export default {
       if (file.ok) response.headers.set('Cache-Control', 'private, max-age=31536000, immutable')
       return response
     }
+    rememberAddress(request)
     return next.fetch(request, env, context)
   },
 }

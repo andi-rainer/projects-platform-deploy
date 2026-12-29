@@ -66,6 +66,7 @@ Server Actions und ISR. Am Projekt ändert sich dafür nichts. Nach dem normalen
 | `package.json`, `package-lock.json` | legen die Versionen von OpenNext und Wrangler fest |
 | `open-next.config.mjs`, `cache.mjs`, `storage.mjs` | Cache für ISR, `fetch` und Tags in einem Durable Object des Projekts |
 | `worker.mjs`, `prepare.mjs` | Einstieg des Workers |
+| `own-address.mjs` | leitet Aufrufe der eigenen Adresse intern an denselben Worker, statt an die Zugangsprüfung |
 
 Ein statischer Export bleibt es, wenn die Konfiguration `output: 'export'` enthält, in der Verwaltung ein Ausgabeordner
 steht, die Plattform auf Vercel läuft oder Next.js älter ist als 15.5.31 bzw. 16.5.2.
@@ -110,4 +111,4 @@ Version 2 gehört zu Plattformen, die jedes Projekt als eigenen Worker betreiben
 einer eigenen Adresse, Pfade in Dateien werden nicht mehr umgeschrieben. `_headers` und `_redirects` liest Cloudflare
 selbst. Ab Version 2.1 gehen auch Plattformen auf Vercel, dort setzt die Plattform beide Dateien um. Version 2.2
 ergänzt `preview`, für verbundene Repos ändert sie nichts. Ab Version 2.3 läuft Next.js mit Server, sobald die Plattform
-das anbietet.
+das anbietet. Version 2.3.1 lässt Projekte ihre eigene Adresse aufrufen und `next/image` Bilder in passender Größe laden.

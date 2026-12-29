@@ -148,7 +148,7 @@ export default async (phase, context) => {
     distDir: '.next',
     basePath: '',
     assetPrefix: undefined,
-    images: { ...config.images, unoptimized: output === 'export' || !config.images?.loaderFile },
+    images: { ...config.images, ...(output === 'export' && { unoptimized: true }) },
   }
 }
 `,
@@ -197,7 +197,7 @@ function packNextServer(server, undo) {
 
   call('@opennextjs/cloudflare/dist/cli/index.js', ['build', '--skipNextBuild', '-c', config, '--openNextConfigPath', join(tools, 'open-next.config.mjs')])
   cpSync(join(tools, 'worker.mjs'), join(output, 'entry.mjs'))
-  for (const name of ['prepare.mjs', 'storage.mjs']) cpSync(join(tools, name), join(output, name))
+  for (const name of ['prepare.mjs', 'own-address.mjs', 'storage.mjs']) cpSync(join(tools, name), join(output, name))
   if (existsSync(join(output, 'cache'))) {
     cpSync(join(output, 'cache'), join(output, 'assets/cdn-cgi/_next_cache'), { recursive: true })
   }
