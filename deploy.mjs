@@ -224,6 +224,8 @@ function packAstroServer(server, undo) {
   cpSync(NEXT_TOOLS, tools, { recursive: true, filter: (path) => basename(path) !== 'node_modules' })
   cpSync(join(ASTRO_TOOLS, 'worker.mjs'), join(tools, 'entry.mjs'))
   cpSync(join(ASTRO_OUTPUT, 'bundle'), join(tools, 'bundle'), { recursive: true })
+  const modules = listFiles(join(tools, 'bundle')).filter((name) => /\.m?js$/.test(name))
+  writeFileSync(join(tools, 'preload.mjs'), modules.map((name) => `import ${JSON.stringify(`./bundle/${name}`)}\n`).join(''))
   run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: tools })
   const config = join(tools, 'wrangler.json')
   writeFileSync(
