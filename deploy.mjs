@@ -47,8 +47,14 @@ const MAX_FILES = 20_000
 const MAX_SERVER_SIZE = 25 * 1024 * 1024
 /** For the Workers of projects with a server. The code is built for exactly this date. */
 const COMPATIBILITY_DATE = '2026-12-17'
+/** The platform sets these for every Worker with a server, and no others. */
+const PLATFORM_FLAGS = ['nodejs_compat', 'global_fetch_strictly_public']
 /** Adapter, configuration and Worker for Next.js, installed into a folder of their own. */
 const NEXT_TOOLS = join(dirname(fileURLToPath(import.meta.url)), 'next')
+/** The Worker around the one that Astro builds. */
+const ASTRO_TOOLS = join(dirname(fileURLToPath(import.meta.url)), 'astro')
+/** Where @astrojs/cloudflare puts its Worker. */
+const ASTRO_OUTPUT = '.cloudflare/output/v1/workers/default'
 const PARALLEL_UPLOADS = 3
 /** How often Vercel may name missing files, in case it does not name all at once. */
 const VERCEL_ROUNDS = 5
@@ -185,7 +191,7 @@ function packNextServer(server, undo) {
       name: 'server',
       main: join(output, 'entry.mjs'),
       compatibility_date: COMPATIBILITY_DATE,
-      compatibility_flags: ['nodejs_compat', 'global_fetch_strictly_public'],
+      compatibility_flags: PLATFORM_FLAGS,
       assets: { directory: join(output, 'assets'), binding: 'ASSETS', run_worker_first: true, html_handling: 'none', not_found_handling: 'none' },
       durable_objects: { bindings: [{ name: 'PROJECT_CACHE', class_name: 'ProjectCache' }] },
       migrations: [{ tag: 'v1', new_sqlite_classes: ['ProjectCache'] }],
@@ -206,6 +212,44 @@ function packNextServer(server, undo) {
   mkdirSync(server)
   for (const name of listFiles(bundle).filter((name) => /\.(js|wasm)$/.test(name))) cpSync(join(bundle, name), join(server, name))
   return join(output, 'assets')
+}
+
+/** Turns the Worker that Astro has built into a single file in `server`. Returns the folder with its files. */
+function packAstroServer(server, undo) {
+  const { compatibilityFlags = [], env: bindings = {} } = JSON.parse(readFileSync(join(ASTRO_OUTPUT, 'worker.config.json'), 'utf8'))
+  const missing = Object.keys(bindings).filter((name) => name !== 'ASSETS')
+  if (missing.length > 0) {
+    throw new DeployError(`Astro erwartet ${missing.join(', ')} von Cloudflare, das bietet die Plattform nicht. In astro.config "session: false" und "imageService: 'passthrough'" setzen.`)
+  }
+  const unknownFlags = compatibilityFlags.filter((flag) => !PLATFORM_FLAGS.includes(flag))
+  if (unknownFlags.length > 0) console.log(`Hinweis: Diese Einstellungen für Cloudflare übernimmt die Plattform nicht: ${unknownFlags.join(', ')}.`)
+  const tools = mkdtempSync(join(tmpdir(), 'projects-platform-astro-'))
+  undo.push(() => rmSync(tools, { recursive: true, force: true }))
+  cpSync(NEXT_TOOLS, tools, { recursive: true, filter: (path) => basename(path) !== 'node_modules' })
+  cpSync(join(ASTRO_TOOLS, 'worker.mjs'), join(tools, 'entry.mjs'))
+  cpSync(join(ASTRO_TOOLS, 'pages.mjs'), join(tools, 'pages.mjs'))
+  cpSync(join(ASTRO_OUTPUT, 'bundle'), join(tools, 'bundle'), { recursive: true })
+  run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: tools })
+  const config = join(tools, 'wrangler.json')
+  writeFileSync(
+    config,
+    JSON.stringify({
+      name: 'server',
+      main: join(tools, 'entry.mjs'),
+      compatibility_date: COMPATIBILITY_DATE,
+      compatibility_flags: PLATFORM_FLAGS,
+      durable_objects: { bindings: [{ name: 'PROJECT_CACHE', class_name: 'ProjectCache' }] },
+      migrations: [{ tag: 'v1', new_sqlite_classes: ['ProjectCache'] }],
+    }),
+  )
+  const packed = join(tools, 'packed')
+  run(process.execPath, [join(tools, 'node_modules/wrangler/bin/wrangler.js'), 'deploy', '-c', config, '--dry-run', '--minify', '--outdir', packed], {
+    env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false' },
+    shell: false,
+  })
+  mkdirSync(server)
+  for (const name of listFiles(packed).filter((name) => /\.(js|wasm)$/.test(name))) cpSync(join(packed, name), join(server, name))
+  return resolve(ASTRO_OUTPUT, 'assets')
 }
 
 /** The lockfile may lie further up, e.g. in a monorepo. */
@@ -248,6 +292,8 @@ function build(manifest, script, output, { name: packageManager, directory }, se
   )
   writeFileSync('package.json', JSON.stringify({ ...manifest, scripts }, null, 2))
   undo.push(() => writeFileSync('package.json', source))
+  // From an earlier build.
+  rmSync(ASTRO_OUTPUT, { recursive: true, force: true })
   let nextOnServer = false
   if ('next' in dependencies) {
     const { version } = createRequire(resolve('package.json'))('next/package.json')
@@ -266,6 +312,11 @@ function build(manifest, script, output, { name: packageManager, directory }, se
     env: { ...env, NUXT_APP_BASE_URL: '/', PUBLIC_URL: '' },
   })
   if (nextOnServer && !existsSync('out/index.html')) return packNextServer(server, undo)
+  if (!output && existsSync(join(ASTRO_OUTPUT, 'assets'))) {
+    // Without a page for the server the adapter leaves only files.
+    if (!existsSync(join(ASTRO_OUTPUT, 'bundle'))) return join(ASTRO_OUTPUT, 'assets')
+    if (server) return packAstroServer(server, undo)
+  }
   if ('next' in dependencies) return 'out'
   if ('nuxt' in dependencies) return '.output/public'
 }

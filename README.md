@@ -77,6 +77,21 @@ Der fertige Code darf 25 MB groß sein.
 Bei einer neuen Version von OpenNext die unterstützten Versionen in `runsOnServer` mit dessen `peerDependencies`
 abgleichen und einen Build mit `check --server` ausprobieren.
 
+## Astro mit Server
+
+Rendert ein Astro-Projekt mit [`@astrojs/cloudflare`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/) auf
+dem Server, bekommt es auf Cloudflare ebenfalls einen Worker. Wrangler bündelt alles zu einer Datei, die Dateien dazu
+liegen in `astro/`: `worker.mjs` ist der Einstieg, `pages.mjs` findet vorgerenderte Seiten. Die Plattform bietet weder KV
+noch Images an, deshalb gehört in `astro.config.mjs`:
+
+```js
+output: 'server',
+session: false,
+adapter: cloudflare({ imageService: 'passthrough' }),
+```
+
+Ohne diesen Adapter oder mit eingetragenem Ausgabeordner bleibt Astro statisch.
+
 ## Preview ohne Repo
 
 AI Agents können über den MCP-Server der Plattform auch einen fertigen Ordner hochladen. Den ganzen Befehl samt
@@ -96,7 +111,7 @@ Im Ordner eines Projekts mit installierten Abhängigkeiten:
 node /pfad/zu/projects-platform-deploy/deploy.mjs check
 ```
 
-Mit `--server` baut es Next.js wie für eine Plattform auf Cloudflare.
+Mit `--server` baut es Next.js und Astro wie für eine Plattform auf Cloudflare.
 
 ## Neue Version veröffentlichen
 
@@ -111,4 +126,5 @@ Version 2 gehört zu Plattformen, die jedes Projekt als eigenen Worker betreiben
 einer eigenen Adresse, Pfade in Dateien werden nicht mehr umgeschrieben. `_headers` und `_redirects` liest Cloudflare
 selbst. Ab Version 2.1 gehen auch Plattformen auf Vercel, dort setzt die Plattform beide Dateien um. Version 2.2
 ergänzt `preview`, für verbundene Repos ändert sie nichts. Ab Version 2.3 läuft Next.js mit Server, sobald die Plattform
-das anbietet. Version 2.3.1 lässt Projekte ihre eigene Adresse aufrufen und `next/image` Bilder in passender Größe laden.
+das anbietet. Version 2.3.1 lässt Projekte ihre eigene Adresse aufrufen und `next/image` Bilder in passender Größe laden. Ab Version 2.4
+läuft auch Astro mit Server.
