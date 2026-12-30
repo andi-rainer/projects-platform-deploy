@@ -92,6 +92,16 @@ adapter: cloudflare({ imageService: 'passthrough' }),
 
 Ohne diesen Adapter oder mit eingetragenem Ausgabeordner bleibt Astro statisch.
 
+`page-cache.mjs` hält fertige Seiten im Durable Object des Projekts, weil Rendern oft mehr als die 10 ms Rechenzeit des
+kostenlosen Tarifs braucht. Wie lange, gibt die Plattform je Projekt mit `PAGE_CACHE_SECONDS` vor. Ist die Zeit um, kommt
+noch einmal die alte Seite, und eine eigene Anfrage rendert die neue. Schlägt das fehl, bleibt die alte.
+
+- Gespeichert wird nur HTML mit Status 200, ohne `Set-Cookie`, ohne `Vary` (außer `Accept-Encoding`) und ohne `private`,
+  `no-store` oder `no-cache` in `Cache-Control`.
+- Anfragen mit Cookies, `Authorization` oder Suchparametern gehen immer an Astro.
+- `X-Platform-Cache` nennt in der Antwort die Herkunft: `new`, `fresh` oder `old`.
+- Jeder Build beginnt mit einem leeren Cache.
+
 ## Preview ohne Repo
 
 AI Agents können über den MCP-Server der Plattform auch einen fertigen Ordner hochladen. Den ganzen Befehl samt
@@ -127,4 +137,4 @@ einer eigenen Adresse, Pfade in Dateien werden nicht mehr umgeschrieben. `_heade
 selbst. Ab Version 2.1 gehen auch Plattformen auf Vercel, dort setzt die Plattform beide Dateien um. Version 2.2
 ergänzt `preview`, für verbundene Repos ändert sie nichts. Ab Version 2.3 läuft Next.js mit Server, sobald die Plattform
 das anbietet. Version 2.3.1 lässt Projekte ihre eigene Adresse aufrufen und `next/image` Bilder in passender Größe laden. Ab Version 2.4
-läuft auch Astro mit Server.
+läuft auch Astro mit Server. Version 2.5 speichert dessen Seiten, wenn die Plattform eine Zeit vorgibt.

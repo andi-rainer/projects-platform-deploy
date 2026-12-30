@@ -13,7 +13,7 @@
 // To try a build without uploading, run this in the folder of a project:
 // `node deploy.mjs check [--script=…] [--output=…] [--server]`
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -227,7 +227,8 @@ function packAstroServer(server, undo) {
   undo.push(() => rmSync(tools, { recursive: true, force: true }))
   cpSync(NEXT_TOOLS, tools, { recursive: true, filter: (path) => basename(path) !== 'node_modules' })
   cpSync(join(ASTRO_TOOLS, 'worker.mjs'), join(tools, 'entry.mjs'))
-  cpSync(join(ASTRO_TOOLS, 'pages.mjs'), join(tools, 'pages.mjs'))
+  for (const name of ['pages.mjs', 'page-cache.mjs']) cpSync(join(ASTRO_TOOLS, name), join(tools, name))
+  writeFileSync(join(tools, 'build.mjs'), `export const BUILD = '${randomUUID()}'\n`)
   cpSync(join(ASTRO_OUTPUT, 'bundle'), join(tools, 'bundle'), { recursive: true })
   run('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: tools })
   const config = join(tools, 'wrangler.json')
